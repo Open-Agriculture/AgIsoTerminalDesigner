@@ -97,14 +97,21 @@ pub enum Command {
     },
     /// Validate the current project.
     Validate,
-    /// Render a preview to a PNG file.
+    /// Render a mask to a PNG file with the editor's renderer: text, fonts,
+    /// pictures and colours are drawn and hidden containers are left out.
+    /// Masks larger than 600 pixels are scaled down to fit 600×600.
     Preview {
+        /// Mask to render (defaults to the Working Set's active mask).
         #[arg(long, allow_hyphen_values = true)]
         mask: Option<String>,
         #[arg(allow_hyphen_values = true, long)]
         output: PathBuf,
         #[arg(long)]
         force: bool,
+        /// Also draw the bounds of every visible object.
+        #[arg(long)]
+        #[serde(default)]
+        outlines: bool,
     },
     /// Save generated IOP, C header, or both.
     Export {
@@ -204,6 +211,9 @@ pub enum ObjectCommand {
         text: String,
         #[arg(long, default_value = "utf16le", allow_hyphen_values = true)]
         encoding: String,
+        /// Pad the text with trailing spaces to this many characters.
+        #[arg(long)]
+        length: Option<usize>,
     },
     List {
         #[arg(allow_hyphen_values = true, long)]
@@ -401,6 +411,9 @@ pub enum ComponentCommand {
         text: String,
         #[arg(long, default_value = "utf16le", allow_hyphen_values = true)]
         encoding: String,
+        /// Pad the text with trailing spaces to this many characters.
+        #[arg(long)]
+        length: Option<usize>,
     },
     List {
         #[arg(allow_hyphen_values = true, long)]
@@ -487,6 +500,10 @@ pub enum ComponentCommand {
         property: String,
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// With property `value`: pad the text with trailing spaces to this
+        /// many characters.
+        #[arg(long)]
+        length: Option<usize>,
     },
     /// Assign a node reference using `node:NAME`, `object:NAME`, or `null`.
     NodeReference {
@@ -712,6 +729,9 @@ pub enum ComponentCommand {
         #[arg(allow_hyphen_values = true, long)]
         description: Option<String>,
     },
+    /// Place a named instance of a component. Use --id-block START to give
+    /// its objects consecutive IDs: the component's nodes, in the order
+    /// `component get` lists them, get START, START+1, and so on.
     InstanceCreate {
         #[arg(allow_hyphen_values = true)]
         name: String,
@@ -733,6 +753,11 @@ pub enum ComponentCommand {
             long = "compiled-override"
         )]
         compiled_ids: Vec<String>,
+        /// Give the instance's objects consecutive IDs from START, one per
+        /// node in component order. --compiled-override still wins for the
+        /// nodes it names.
+        #[arg(long, value_name = "START")]
+        id_block: Option<String>,
     },
     /// Rename a component instance. Header names of its objects follow
     /// (`<instance>_<node>`).
@@ -742,6 +767,8 @@ pub enum ComponentCommand {
         #[arg(value_name = "NEW_NAME", allow_hyphen_values = true)]
         name: String,
     },
+    /// Set an instance's display-list index or its object IDs
+    /// (--id-block START or --compiled-override NODE_NAME=ID).
     InstanceMetadata {
         #[arg(value_name = "INSTANCE_NAME", allow_hyphen_values = true)]
         instance_id: String,
@@ -753,6 +780,11 @@ pub enum ComponentCommand {
             long = "compiled-override"
         )]
         compiled_ids: Vec<String>,
+        /// Give the instance's objects consecutive IDs from START, one per
+        /// node in component order. --compiled-override still wins for the
+        /// nodes it names.
+        #[arg(long, value_name = "START")]
+        id_block: Option<String>,
     },
     OverrideSet {
         #[arg(value_name = "INSTANCE_NAME", allow_hyphen_values = true)]
@@ -1277,6 +1309,25 @@ pub enum LabelCommand {
     },
 }
 
+fn parse_length(value: &str) -> Result<usize, Value> {
+    value.parse().map_err(|_| {
+        error(
+            "INVALID_USAGE",
+            format!("length must be a number of characters, got '{value}'"),
+        )
+    })
+}
+
+/// Pad text for `--length`; leave it unchanged without one.
+fn padded(text: &str, length: Option<usize>) -> Result<std::borrow::Cow<'_, str>, Value> {
+    match length {
+        Some(length) => crate::cli::string_authoring::pad_text(text, length)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|message| error("INVALID_USAGE", message)),
+        None => Ok(std::borrow::Cow::Borrowed(text)),
+    }
+}
+
 pub fn cli_id(value: &str) -> Result<u16, Value> {
     let (digits, radix) = value
         .strip_prefix("0x")
@@ -1284,6 +1335,106 @@ pub fn cli_id(value: &str) -> Result<u16, Value> {
         .unwrap_or((value, 10));
     u16::from_str_radix(digits, radix)
         .map_err(|_| error("INVALID_USAGE", format!("'{value}' must be an object ID")))
+}
+
+/// Give every node of a component a consecutive object ID starting at
+/// `start`, in definition order (the order `component get` lists them).
+fn id_block_ids(
+    project: &crate::EditorProject,
+    component: crate::components::ComponentId,
+    start: &str,
+) -> Result<BTreeMap<crate::components::ComponentNodeId, u16>, Value> {
+    let start = cli_id(start)?;
+    let definition = project
+        .component_source()
+        .definitions
+        .get(&component)
+        .ok_or_else(|| error("INVALID_USAGE", "The component does not exist"))?;
+    let count = definition.nodes.len();
+    let last = usize::from(start) + count.saturating_sub(1);
+    if last >= usize::from(u16::MAX) {
+        return Err(error(
+            "INVALID_USAGE",
+            format!(
+                "--id-block {start} needs {count} IDs ({start}–{last}), past the last object ID 65534"
+            ),
+        ));
+    }
+    Ok(definition
+        .nodes
+        .iter()
+        .zip(start..)
+        .map(|(node, id)| (node.id, id))
+        .collect())
+}
+
+/// Check an instance's chosen node IDs: no two nodes may share an ID, and no
+/// ID may belong to another object. IDs the instance itself already uses
+/// (when renumbering `instance`) are free to reuse. Errors name the objects.
+fn check_compiled_ids(
+    project: &crate::EditorProject,
+    component: crate::components::ComponentId,
+    instance: Option<crate::components::ComponentInstanceId>,
+    compiled: &BTreeMap<crate::components::ComponentNodeId, u16>,
+) -> Result<(), Value> {
+    let node_name = |node: &crate::components::ComponentNodeId| {
+        project
+            .component_source()
+            .definitions
+            .get(&component)
+            .and_then(|definition| definition.nodes.iter().find(|n| n.id == *node))
+            .map(|node| node.name.clone())
+            .unwrap_or_else(|| node.to_string())
+    };
+    let mut seen = BTreeMap::new();
+    for (node, id) in compiled {
+        if let Some(other) = seen.insert(*id, node) {
+            return Err(error(
+                "INVALID_USAGE",
+                format!(
+                    "Nodes '{}' and '{}' would both get object ID {id}",
+                    node_name(other),
+                    node_name(node)
+                ),
+            ));
+        }
+    }
+    let own: std::collections::BTreeSet<u16> = instance
+        .and_then(|id| {
+            project
+                .component_source()
+                .instances
+                .iter()
+                .find(|candidate| candidate.id == id)
+        })
+        .map(|instance| instance.compiled_ids.values().copied().collect())
+        .unwrap_or_default();
+    // The pool holds ordinary objects; objects generated by other instances
+    // are only listed in those instances' compiled IDs.
+    let names = project.component_object_names();
+    let taken: Vec<String> = compiled
+        .iter()
+        .filter(|(_, id)| !own.contains(id))
+        .filter_map(|(node, id)| {
+            let occupant = names.get(id).cloned().or_else(|| {
+                let object = project
+                    .get_pool()
+                    .object_by_id(ag_iso_stack::object_pool::ObjectId::new(*id).ok()?)?;
+                Some(project.get_object_info(object).get_name(object))
+            })?;
+            Some(format!("{} → {id}, used by {occupant}", node_name(node)))
+        })
+        .collect();
+    if !taken.is_empty() {
+        return Err(error(
+            "INVALID_USAGE",
+            format!(
+                "Object IDs already in use: {}. Pick a free block from `object list --columns id,name`",
+                taken.join("; ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Build a CLI command that reproduces metadata for the object with this name.
@@ -1765,11 +1916,12 @@ fn command_edit_actions_now(
                 property,
                 text,
                 encoding,
+                length,
             } => one(EditActionKind::Operation {
                 operation: Operation::SetProperty {
                     object: typed_target(id),
                     property: typed_property(property)?,
-                    value: crate::cli::string_authoring::encode(text, encoding)
+                    value: crate::cli::string_authoring::encode(&padded(text, *length)?, encoding)
                         .map_err(|message| error("INVALID_USAGE", message))?,
                 },
             }),
@@ -1784,6 +1936,7 @@ fn command_edit_actions_now(
             }),
             ObjectCommand::Set { id, assignments } => {
                 let mut values = BTreeMap::new();
+                let mut length = None;
                 for assignment in assignments {
                     let (property, value) = assignment.split_once('=').ok_or_else(|| {
                         error(
@@ -1791,6 +1944,12 @@ fn command_edit_actions_now(
                             format!("expected property=value, got '{assignment}'"),
                         )
                     })?;
+                    if property == "length" {
+                        if length.replace(parse_length(value)?).is_some() {
+                            return Err(error("INVALID_USAGE", "Repeated property 'length'"));
+                        }
+                        continue;
+                    }
                     if values
                         .insert(typed_property(property)?, value.to_owned())
                         .is_some()
@@ -1804,6 +1963,7 @@ fn command_edit_actions_now(
                 one(EditActionKind::SetProperties {
                     object: typed_target(id),
                     values,
+                    length,
                 })
             }
             ObjectCommand::Rename { id, name } => one(EditActionKind::ObjectRename {
@@ -2250,12 +2410,13 @@ fn command_edit_actions_now(
                 property,
                 text,
                 encoding,
+                length,
             } => author_component(
                 crate::cli::component_authoring::ComponentAuthoringAction::NodePropertySet {
                     component_id: component_target(project, component_id)?,
                     node_id: node_target(project, component_id, node_id)?,
                     property: typed_property(property)?,
-                    value: crate::cli::string_authoring::encode(text, encoding)
+                    value: crate::cli::string_authoring::encode(&padded(text, *length)?, encoding)
                         .map_err(|message| error("INVALID_USAGE", message))?,
                 },
             ),
@@ -2333,12 +2494,22 @@ fn command_edit_actions_now(
                 node_id,
                 property,
                 value,
-            } => one(EditActionKind::ComponentNodeSet {
-                component_id: component_target(project, component_id)?,
-                node_id: node_target(project, component_id, node_id)?,
-                property: typed_property(property)?,
-                value: value.clone(),
-            }),
+                length,
+            } => {
+                let property = typed_property(property)?;
+                if length.is_some() && property != PropertyKey::Value {
+                    return Err(error(
+                        "INVALID_USAGE",
+                        "--length applies to the value property",
+                    ));
+                }
+                one(EditActionKind::ComponentNodeSet {
+                    component_id: component_target(project, component_id)?,
+                    node_id: node_target(project, component_id, node_id)?,
+                    property,
+                    value: padded(value, *length)?.into_owned(),
+                })
+            }
             ComponentCommand::NodeReference {
                 component_id,
                 node_id,
@@ -2683,24 +2854,30 @@ fn command_edit_actions_now(
                 child_index,
                 overrides,
                 compiled_ids,
+                id_block,
             } => {
-                let mut compiled = BTreeMap::new();
+                let component = component_target(project, component_id)?;
+                let mut compiled = match id_block {
+                    Some(start) => id_block_ids(project.unwrap(), component, start)?,
+                    None => BTreeMap::new(),
+                };
+                let mut explicit = std::collections::BTreeSet::new();
                 for mapping in compiled_ids {
                     let (node, object) = mapping.rsplit_once('=').ok_or_else(|| {
                         error("INVALID_USAGE", "compiled override requires NODE_NAME=ID")
                     })?;
-                    if compiled
-                        .insert(node_target(project, component_id, node)?, cli_id(object)?)
-                        .is_some()
-                    {
+                    let node = node_target(project, component_id, node)?;
+                    if !explicit.insert(node) {
                         return Err(error("INVALID_USAGE", "repeated compiled node name"));
                     }
+                    compiled.insert(node, cli_id(object)?);
                 }
+                check_compiled_ids(project.unwrap(), component, None, &compiled)?;
                 author_component(
                     crate::cli::component_authoring::ComponentAuthoringAction::InstanceCreate {
                         id: crate::components::ComponentInstanceId(uuid::Uuid::new_v4()),
                         name: name.clone(),
-                        component_id: component_target(project, component_id)?,
+                        component_id: component,
                         parent: crate::cli::names::object_id(
                             project.unwrap(),
                             parent.strip_prefix("name:").unwrap_or(parent),
@@ -2728,31 +2905,60 @@ fn command_edit_actions_now(
                 instance_id,
                 child_index,
                 compiled_ids,
+                id_block,
             } => {
-                let mut compiled = BTreeMap::new();
+                let project_ref = project.ok_or_else(|| {
+                    error(
+                        "INVALID_USAGE",
+                        "Instance metadata requires a loaded project",
+                    )
+                })?;
+                let instance_uuid = instance_target(project, instance_id)?;
+                let instance = project_ref
+                    .component_source()
+                    .instances
+                    .iter()
+                    .find(|instance| instance.id == instance_uuid)
+                    .ok_or_else(|| {
+                        error(
+                            "INVALID_USAGE",
+                            format!("No component instance named '{instance_id}'"),
+                        )
+                    })?;
+                let mut compiled = match id_block {
+                    Some(start) => id_block_ids(project_ref, instance.component_id, start)?,
+                    None => BTreeMap::new(),
+                };
+                let mut explicit = std::collections::BTreeSet::new();
                 for mapping in compiled_ids {
                     let (node, object) = mapping.rsplit_once('=').ok_or_else(|| {
                         error("INVALID_USAGE", "compiled override requires NODE_NAME=ID")
                     })?;
-                    if compiled
-                        .insert(
-                            crate::cli::names::node_id_for_instance(
-                                project.unwrap(),
-                                instance_id,
-                                node,
-                            )
-                            .map_err(|message| error("INVALID_USAGE", message))?,
-                            cli_id(object)?,
-                        )
-                        .is_some()
-                    {
+                    let node =
+                        crate::cli::names::node_id_for_instance(project_ref, instance_id, node)
+                            .map_err(|message| error("INVALID_USAGE", message))?;
+                    if !explicit.insert(node) {
                         return Err(error("INVALID_USAGE", "repeated compiled node name"));
                     }
+                    compiled.insert(node, cli_id(object)?);
                 }
+                check_compiled_ids(
+                    project_ref,
+                    instance.component_id,
+                    Some(instance_uuid),
+                    &compiled,
+                )?;
+                // Changing IDs alone keeps the instance where it is in its
+                // parent's display list.
+                let child_index = if child_index.is_none() && !compiled.is_empty() {
+                    instance.child_index
+                } else {
+                    *child_index
+                };
                 author_component(
                     crate::cli::component_authoring::ComponentAuthoringAction::InstanceMetadata {
-                        instance_id: instance_target(project, instance_id)?,
-                        child_index: *child_index,
+                        instance_id: instance_uuid,
+                        child_index,
                         compiled_ids: compiled,
                     },
                 )

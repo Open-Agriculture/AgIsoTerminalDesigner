@@ -52,6 +52,7 @@ pub(crate) fn build_page(
         materialized,
         items: Vec::new(),
         ancestry: HashSet::new(),
+        into_components: false,
     };
     let root_id = root_object.id().value();
     builder.ancestry.insert(root_id);
@@ -87,11 +88,50 @@ pub(crate) fn build_page(
     }
 }
 
+/// Bounds of every visible object drawn on a mask, the mask itself excluded,
+/// including the objects component instances generate. For display only:
+/// generated objects have no placement targets.
+pub(crate) fn mask_bounds(
+    project: &EditorProject,
+    materialized: &MaterializedProject,
+    root: u16,
+) -> Vec<egui::Rect> {
+    let bounds = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(project.mask_size as f32, project.mask_size as f32),
+    );
+    let mut builder = SceneBuilder {
+        project,
+        materialized,
+        items: Vec::new(),
+        ancestry: HashSet::from([root]),
+        into_components: true,
+    };
+    builder.push_object(
+        root,
+        bounds.min,
+        bounds,
+        bounds,
+        Vec::new(),
+        None,
+        true,
+        None,
+    );
+    builder
+        .items
+        .into_iter()
+        .filter(|item| !item.path.is_empty())
+        .map(|item| item.rect)
+        .collect()
+}
+
 struct SceneBuilder<'a> {
     project: &'a EditorProject,
     materialized: &'a MaterializedProject,
     items: Vec<SceneItem>,
     ancestry: HashSet<u16>,
+    /// Also visit objects generated inside component instances.
+    into_components: bool,
 }
 
 impl SceneBuilder<'_> {
@@ -196,10 +236,12 @@ impl SceneBuilder<'_> {
 
         // A materialized component root is the instance's movable unit. Its
         // generated descendants have no independent canvas placement targets.
-        if matches!(
-            self.materialized.source_map.by_object_id.get(&object_id),
-            Some(MaterializedSource::ComponentNode { .. })
-        ) {
+        if !self.into_components
+            && matches!(
+                self.materialized.source_map.by_object_id.get(&object_id),
+                Some(MaterializedSource::ComponentNode { .. })
+            )
+        {
             return;
         }
         if children.is_empty() {
