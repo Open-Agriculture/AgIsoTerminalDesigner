@@ -172,7 +172,19 @@ mod native {
             let mut response = self.request(action, args)?;
             let bytes = decode_output(&response["result"], field)?;
             write_output(output, &bytes, force)?;
-            response["result"] = json!({"output":output,"bytes":bytes.len()});
+            // Keep the result's other plain fields (such as a preview's size)
+            // next to the written file; drop the encoded payload.
+            let mut result = serde_json::Map::new();
+            if let Value::Object(fields) = &response["result"] {
+                for (key, value) in fields {
+                    if key != field && !value.is_object() && !value.is_array() {
+                        result.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            result.insert("output".into(), json!(output));
+            result.insert("bytes".into(), json!(bytes.len()));
+            response["result"] = Value::Object(result);
             Ok(response)
         }
     }
@@ -326,7 +338,7 @@ mod native {
         match &cli.command {
             Command::Capabilities => {
                 return Ok(json!({"success":true,"result":{
-                    "cli_api_version":6,"json_input":false,"atomic_command_files":true,"max_edit_actions":MAX_EDIT_ACTIONS,
+                    "cli_api_version":7,"json_input":false,"atomic_command_files":true,"max_edit_actions":MAX_EDIT_ACTIONS,
                     "commands":Cli::command().get_subcommands().map(|c|json!({"name":c.get_name(),"description":c.get_about().map(ToString::to_string),"subcommands":c.get_subcommands().map(|s|s.get_name()).collect::<Vec<_>>()})).collect::<Vec<_>>()
                 }}))
             }
@@ -467,7 +479,7 @@ mod native {
                     Err(response)
                 } else { Ok(response) }
             },
-            Command::Preview {mask,output,force}=>client.output(A::PreviewDesign,json!({"mask_id":mask}),"png_base64",&output,force),
+            Command::Preview {mask,output,force,outlines}=>client.output(A::PreviewDesign,json!({"mask_id":mask,"outlines":outlines}),"png_base64",&output,force),
             Command::Export {command}=>export(&client,command),
             Command::Run {file}=>run_file(&client,&file),
             Command::Region {root,region,types,limit}=>client.request(A::InspectDesignRegion,json!({"root_id":root,"region":region,"types":types,"max_results":limit})),

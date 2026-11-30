@@ -1443,3 +1443,234 @@ fn retargeting_a_position_parameter_moves_the_new_child_in_the_master() {
         [("Badge".to_owned(), 10, 8), ("Icon".to_owned(), 10, 8)]
     );
 }
+
+#[test]
+fn instances_take_object_ids_from_a_block() {
+    let _session = CLI_SESSION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let cwd = temp_dir("aitd-id-block");
+    new_session(&cwd);
+    run_all(
+        &cwd,
+        &[
+            "object create WorkingSet WS",
+            "object create DataMask Main",
+            "object create Button Base",
+            "object create OutputString Value",
+            "object create FontAttributes Font",
+            "reference set WS active_mask Main",
+            "object set Base width=148 height=60",
+            "object set Value width=140 height=20",
+            "reference set Value font_attributes Font",
+            "placement add Base Value 0 8",
+            "placement add Main Base 10 20",
+            "component capture Base Toggle",
+            "component instance-create Panel Toggle Main 200 10 --id-block 3000",
+        ],
+    );
+    // Base, Value and the copied Font: three nodes, three IDs.
+    let names: Vec<String> = [3000, 3001, 3002]
+        .iter()
+        .map(|id| {
+            get(&cwd, &id.to_string())["result"]["objects"][0]["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().all(|name| name.starts_with("Panel/")),
+        "{names:?}"
+    );
+
+    let overlap = failure(cli(
+        &cwd,
+        &[
+            "component",
+            "instance-create",
+            "Other",
+            "Toggle",
+            "Main",
+            "0",
+            "100",
+            "--id-block",
+            "3001",
+        ],
+    ));
+    let message = overlap["error"]["message"].as_str().unwrap();
+    assert!(message.contains("already in use"), "{message}");
+    assert!(message.contains("3001, used by Panel/Value"), "{message}");
+
+    // Renumbering keeps the instance's place and may reuse its own IDs.
+    success(cli(
+        &cwd,
+        &[
+            "component",
+            "instance-metadata",
+            "Panel",
+            "--id-block",
+            "3001",
+        ],
+    ));
+    get(&cwd, "3003");
+    success(cli(
+        &cwd,
+        &[
+            "component",
+            "instance-metadata",
+            "Panel",
+            "--id-block",
+            "4000",
+        ],
+    ));
+    get(&cwd, "4002");
+    failure(cli(&cwd, &["object", "get", "3001"]));
+
+    // Only the final IDs count: an override that moves a node off a taken
+    // slot (4002 is Panel/Font) frees that slot.
+    success(cli(
+        &cwd,
+        &[
+            "component",
+            "instance-create",
+            "Other",
+            "Toggle",
+            "Main",
+            "0",
+            "100",
+            "--id-block",
+            "4002",
+            "--compiled-override",
+            "Base=5000",
+        ],
+    ));
+    get(&cwd, "5000");
+    get(&cwd, "4004");
+}
+
+#[test]
+fn strings_are_padded_to_a_fixed_length() {
+    let _session = CLI_SESSION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let cwd = temp_dir("aitd-string-length");
+    new_session(&cwd);
+    run_all(
+        &cwd,
+        &[
+            "object create StringVariable Caption",
+            "object create Button Start",
+        ],
+    );
+    let value =
+        |cwd: &Path| get(cwd, "Caption")["result"]["objects"][0]["properties"]["value"].clone();
+    success(cli(
+        &cwd,
+        &["object", "set", "Caption", "value=READY", "length=8"],
+    ));
+    assert_eq!(value(&cwd), "READY   ");
+    success(cli(&cwd, &["object", "set", "Caption", "length=10"]));
+    assert_eq!(value(&cwd), "READY     ");
+
+    let long = failure(cli(
+        &cwd,
+        &["object", "set", "Caption", "value=TOO LONG", "length=3"],
+    ));
+    assert!(
+        long["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than length=3"),
+        "{long}"
+    );
+    failure(cli(&cwd, &["object", "set", "Start", "length=4"]));
+
+    success(cli(
+        &cwd,
+        &[
+            "object",
+            "text-set",
+            "Caption",
+            "value",
+            "Ab",
+            "--encoding",
+            "Latin1",
+            "--length",
+            "4",
+        ],
+    ));
+    let encoded = value(&cwd);
+    assert_eq!(
+        encoded["encoded_bytes"],
+        serde_json::json!([b'A', b'b', b' ', b' ']),
+        "{encoded}"
+    );
+}
+
+#[test]
+fn preview_draws_content_and_leaves_out_hidden_containers() {
+    let _session = CLI_SESSION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let cwd = temp_dir("aitd-preview");
+    new_session(&cwd);
+    run_all(
+        &cwd,
+        &[
+            "project settings set mask_size=200",
+            "object create WorkingSet WS",
+            "object create DataMask Main",
+            "object create Container Box",
+            "object create OutputRectangle Fill",
+            "object create FillAttributes Blue",
+            "object create LineAttributes Line",
+            "reference set WS active_mask Main",
+            "object set Main background_colour=#FFFFFF",
+            "object set Box width=100 height=100 hidden=true",
+            "object set Fill width=100 height=100",
+            "object set Blue fill_type=2 fill_colour=#0000FF",
+            "reference set Fill fill_attributes Blue",
+            "reference set Fill line_attributes Line",
+            "placement add Box Fill 0 0",
+            "placement add Main Box 50 50",
+        ],
+    );
+    let blue_pixels = |cwd: &Path, name: &str| {
+        let result = success(cli(cwd, &["preview", "--output", name]));
+        assert_eq!(result["result"]["width"], 200, "{result}");
+        let image = image::open(cwd.join(name)).unwrap().to_rgba8();
+        image
+            .pixels()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50)
+            .count()
+    };
+    assert_eq!(blue_pixels(&cwd, "hidden.png"), 0);
+    success(cli(&cwd, &["object", "set", "Box", "hidden=false"]));
+    assert!(blue_pixels(&cwd, "shown.png") > 90 * 90);
+
+    // Outlines include objects inside component instances.
+    run_all(
+        &cwd,
+        &[
+            "object create Button Go",
+            "object create OutputString GoLabel",
+            "object create FontAttributes GoFont",
+            "object set Go width=60 height=40",
+            "object set GoLabel width=30 height=10",
+            "reference set GoLabel font_attributes GoFont",
+            "placement add Go GoLabel 0 0",
+            "placement add Main Go 0 0",
+            "component capture Go GoButton",
+        ],
+    );
+    success(cli(
+        &cwd,
+        &["preview", "--outlines", "--output", "outlined.png"],
+    ));
+    let image = image::open(cwd.join("outlined.png")).unwrap().to_rgba8();
+    let magenta = |x: u32, y: u32| image.get_pixel(x, y).0 == [255, 0, 255, 255];
+    // The label's top edge lies inside the button face, above the button's bottom edge.
+    let label_edge = (1..50).find(|y| magenta(20, *y) && *y > 2);
+    assert!(label_edge.is_some_and(|y| y < 39), "{label_edge:?}");
+}

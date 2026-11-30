@@ -144,6 +144,10 @@ pub enum EditActionKind {
     SetProperties {
         object: ObjectTarget,
         values: BTreeMap<PropertyKey, String>,
+        /// Pad the string `value` (the new one, or the current one when none
+        /// is assigned) with trailing spaces to this many characters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<usize>,
     },
     Relationship {
         #[serde(default)]
@@ -746,7 +750,11 @@ fn apply_kind(
             ComponentService::apply_intents(project, &[action]).map_err(|e| e.to_string())
         }
         A::Settings { values } => settings(project, values),
-        A::SetProperties { object, values } => set_properties(project, object, values),
+        A::SetProperties {
+            object,
+            values,
+            length,
+        } => set_properties(project, object, values, length),
         A::GraphicImport {
             filename,
             bytes,
@@ -2374,6 +2382,7 @@ fn set_properties(
     project: &mut EditorProject,
     target: ObjectTarget,
     values: BTreeMap<PropertyKey, String>,
+    length: Option<usize>,
 ) -> Result<(), String> {
     let id = resolve_object(project, &target)?;
     let object = project
@@ -2382,6 +2391,26 @@ fn set_properties(
         .ok_or_else(|| format!("Object {id} not found"))?;
     let mut transaction =
         crate::operations::OperationTransaction::new(Some("Set object properties".into()));
+    if let Some(length) = length {
+        if !matches!(
+            object,
+            Object::OutputString(_) | Object::InputString(_) | Object::StringVariable(_)
+        ) {
+            return Err(format!(
+                "length= applies to Output String, Input String and String Variable objects, not {:?}",
+                object.object_type()
+            ));
+        }
+        if !values.contains_key(&PropertyKey::Value) {
+            let current =
+                get_object_property(object, PropertyKey::Value).map_err(|e| e.to_string())?;
+            transaction.add_operation(Operation::SetProperty {
+                object: ObjectTarget::id(id),
+                property: PropertyKey::Value,
+                value: crate::cli::string_authoring::pad_value(&current, length)?,
+            });
+        }
+    }
     for (property, raw) in values {
         let descriptor = get_property_descriptors(object.object_type())
             .into_iter()
@@ -2406,16 +2435,20 @@ fn set_properties(
                 }
             } else {
                 let prototype = get_object_property(object, property).map_err(|e| e.to_string())?;
+                let mut value = parse_property_value(
+                    project,
+                    object.object_type(),
+                    property,
+                    &prototype,
+                    &raw,
+                )?;
+                if let (Some(length), PropertyKey::Value) = (length, property) {
+                    value = crate::cli::string_authoring::pad_value(&value, length)?;
+                }
                 Operation::SetProperty {
                     object: ObjectTarget::id(id),
                     property,
-                    value: parse_property_value(
-                        project,
-                        object.object_type(),
-                        property,
-                        &prototype,
-                        &raw,
-                    )?,
+                    value,
                 }
             },
         );

@@ -433,10 +433,21 @@ pub fn execute(
                     })
                 })
                 .transpose()?;
-            let preview = cli::preview::render_design_preview(state, mask_id)
-                .map_err(|error| DomainError::new("INSPECTION_FAILED", format!("{error:?}")))?;
+            let mut options = cli::preview::PreviewOptions::default();
+            if args
+                .get("outlines")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let mask = mask_id.or_else(|| cli::active_mask(&state.pool).map(|id| id.value()));
+                if let Some(mask) = mask {
+                    options.outlines = crate::canvas::mask_object_bounds(project, mask);
+                }
+            }
+            let preview = cli::preview::render_design_preview_with(state, mask_id, options)
+                .map_err(|error| DomainError::new("INSPECTION_FAILED", error.to_string()))?;
             Ok(
-                json!({"width":preview.width,"height":preview.height,"mask_id":preview.mask_id,"png_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&preview.image.bytes)}),
+                json!({"width":preview.width,"height":preview.height,"mask_id":preview.mask_id,"scale":preview.scale,"png_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&preview.image.bytes)}),
             )
         }
         AutomationAction::GetGraphic => {

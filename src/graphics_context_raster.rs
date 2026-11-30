@@ -48,6 +48,9 @@ pub(crate) fn rasterize_paint(
                 Pos2::ZERO,
                 Vec2::new(width as f32, height as f32),
             )),
+            // Software rasterization has no GPU texture limit; let large
+            // pictures load instead of tripping egui's default 2048 side.
+            max_texture_side: Some(u16::MAX as usize),
             ..Default::default()
         },
         |ui| {
