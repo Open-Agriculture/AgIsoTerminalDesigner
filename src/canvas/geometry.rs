@@ -120,7 +120,10 @@ pub(crate) fn mask_bounds(
     builder
         .items
         .into_iter()
-        .filter(|item| !item.path.is_empty())
+        // Skip the mask itself and objects clipped away entirely.
+        .filter(|item| {
+            !item.path.is_empty() && item.hit_rect.width() > 0.0 && item.hit_rect.height() > 0.0
+        })
         .map(|item| item.rect)
         .collect()
 }

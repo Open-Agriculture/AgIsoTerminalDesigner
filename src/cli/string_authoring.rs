@@ -120,11 +120,17 @@ pub fn pad_value(value: &Value, length: usize) -> Result<Value, String> {
         VtString::Encoded { mut encoded_bytes } => {
             let wide = encoded_bytes.starts_with(&[0xff, 0xfe]);
             let count = if wide {
+                if encoded_bytes.len() % 2 != 0 {
+                    return Err("Encoded UTF-16LE string has an odd byte count".into());
+                }
                 char::decode_utf16(
                     encoded_bytes[2..]
                         .chunks_exact(2)
                         .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
                 )
+                .collect::<Result<String, _>>()
+                .map_err(|_| "Encoded UTF-16LE string contains an unpaired surrogate".to_owned())?
+                .chars()
                 .count()
             } else {
                 encoded_bytes.len()
@@ -164,5 +170,7 @@ mod tests {
             pad_value(&wide, 3).unwrap(),
             encode("Ab ", "utf16le").unwrap()
         );
+        let dangling = serde_json::json!({"encoded_bytes": [0xff, 0xfe, 0x41, 0x00, 0x42]});
+        assert!(pad_value(&dangling, 3).is_err());
     }
 }
