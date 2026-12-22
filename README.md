@@ -51,6 +51,7 @@ This project is under **active development**. While some features may not yet be
 - Common new objects start with a usable size, and required Font or Line Attributes are filled in; missing required references are marked
 - Reuse groups of objects as components, manage shared Font, Line and Fill Attributes, replace every reference to an object, and reassign object IDs
 - Convert images to Picture Graphics: pick the format, colour mapping and transparency, store a smaller image, and compare the sizes
+- Check, preview and export one design for several physical terminals, with scaling and VT2/VT3 replacements; see the [design guidelines](docs/iop-design-guidelines.md)
 - Import a pool split over several IOP files; export an IOP, a C header with object IDs, or a CLI ZIP
 
 ### Interactive layout editor
@@ -95,6 +96,17 @@ Output Strings use the selected VT version's presentation rules from ISO 11783-6
 Imported strings retain their original bytes and decode using their ISO-8859 font character set or UTF-16LE BOM. Editing text converts it to Unicode, exported as a UTF-16LE WideString (VT version 4 and later). Unsupported proprietary encodings display a diagnostic. Export rejects strings exceeding their encoded byte-length limit. A shared String Variable is decoded separately for each rendered field; its text editor uses the first referencing field's character set.
 
 Project Settings supports VT2–VT6 with compatibility checks, undo/redo, and version-aware authoring and preview. VT2/VT3 export uses the consumers' 8-bit font encodings and rejects unrepresentable text. Raw IOP import asks for its target version and rejects malformed records. Existing incompatible projects remain editable for repair; binary export waits until they are compatible. New `.aitp` saves use lossless authoring format v2, while v1 files remain readable.
+
+### Designing for real terminals
+
+Terminals differ in VT version, mask size, designator size, fonts and touch support. Your project stays the reference design; the designer evaluates and converts copies of it.
+
+- **Project → Project Settings… → Terminals** lists measured terminals and your own. Profiles and selected targets are saved in the `.aitp` project, never in an IOP.
+- **Canvas → Terminals** shows masks, soft keys and designators on each target side by side: *Unscaled* as an unchanged upload would look, and *Adapted* after conversion.
+- **Project → Terminal Compatibility** lists findings per terminal with measurements and what to change.
+- **File → Export for Terminals…** writes a ZIP with an IOP and a `report.json` per terminal. Object IDs stay the same in every variant. Terminals with unresolved errors get only a report.
+
+Normal saving and IOP export keep their own rules and are never blocked by findings for other terminals. Read the [design guidelines](docs/iop-design-guidelines.md) before you start a pool.
 
 ### What's Next
 

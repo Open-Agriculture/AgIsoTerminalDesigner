@@ -171,6 +171,33 @@ pub fn macro_command_targets(
     Ok(targets)
 }
 
+/// The byte range of each command in a stream, including its padding.
+/// Fails like [`validate_macro_commands`].
+pub fn macro_command_ranges(
+    bytes: &[u8],
+    version: VtVersion,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    validate_macro_commands(bytes, version)?;
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let length = match bytes[offset] {
+            0xB3 => {
+                (5 + usize::from(u16::from_le_bytes([bytes[offset + 3], bytes[offset + 4]]))).max(8)
+            }
+            0xB8 => (3 + graphics_subcommand_length(bytes, offset + 3)?).max(8),
+            command => {
+                command_spec(command)
+                    .expect("validated command has a spec")
+                    .length
+            }
+        };
+        ranges.push(offset..offset + length);
+        offset += length;
+    }
+    Ok(ranges)
+}
+
 /// Validate the framing and version availability of a Macro command stream.
 ///
 /// Command offsets in errors are zero-based offsets into `bytes`. Only

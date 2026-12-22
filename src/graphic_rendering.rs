@@ -22,6 +22,22 @@ fn graphic<'a>(pool: &'a ObjectPool, object: &ScaledGraphic) -> Option<&'a Objec
     None
 }
 
+/// The size of a picture's own pixels, which scale type 0 draws unscaled.
+pub(crate) fn raw_size(graphic: &Object) -> Option<(u32, u32)> {
+    match graphic {
+        Object::PictureGraphic(picture) => {
+            Some((picture.actual_width.into(), picture.actual_height.into()))
+        }
+        Object::GraphicData(graphic) if graphic.format == 0 => image::ImageReader::with_format(
+            std::io::Cursor::new(&graphic.data),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .ok(),
+        _ => None,
+    }
+}
+
 fn image_rect(field: Rect, source: Vec2, scale_type: u8) -> Option<Rect> {
     if !field.is_positive() || source.x <= 0.0 || source.y <= 0.0 {
         return None;

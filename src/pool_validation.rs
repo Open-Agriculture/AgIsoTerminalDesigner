@@ -856,13 +856,13 @@ fn validate_macro_command_targets(
 fn validate_macro_graph(pool: &ObjectPool, version: VtVersion) -> Vec<ValidationDiagnostic> {
     use ag_iso_stack::object_pool::object::Object;
     use ag_iso_stack::object_pool::object_attributes::Event;
-    use std::collections::{HashMap, HashSet};
-    let macros: HashSet<u16> = pool
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let macros: BTreeSet<u16> = pool
         .objects()
         .iter()
         .filter_map(|object| matches!(object, Object::Macro(_)).then_some(object.id().value()))
         .collect();
-    let mut edges: HashMap<u16, HashSet<u16>> = HashMap::new();
+    let mut edges: BTreeMap<u16, BTreeSet<u16>> = BTreeMap::new();
     for object in pool.objects() {
         let Object::Macro(macro_object) = object else {
             continue;

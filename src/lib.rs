@@ -46,6 +46,7 @@ pub mod object_properties;
 pub mod operations;
 pub mod pool_validation;
 mod shape_editing;
+pub mod terminal;
 pub mod ui_style;
 pub mod vt_compatibility;
 pub mod vt_macro_commands;

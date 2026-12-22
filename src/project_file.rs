@@ -2,7 +2,7 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! Authors: Daan Steenbergen
 
-use crate::{ObjectIdRanges, ObjectInfo, SoftKeyLayout};
+use crate::{terminal::TerminalSettings, ObjectIdRanges, ObjectInfo, SoftKeyLayout};
 use ag_iso_stack::object_pool::{object::Object, vt_version::VtVersion, ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -88,6 +88,11 @@ pub struct ProjectSettings {
     /// project files, which receive the current defaults without ID changes.
     #[serde(default)]
     pub object_id_ranges: ObjectIdRanges,
+
+    /// Custom terminal profiles and selected target terminals. Editor
+    /// metadata that is never exported to an IOP.
+    #[serde(default, skip_serializing_if = "TerminalSettings::is_empty")]
+    pub terminals: TerminalSettings,
 }
 
 impl ProjectFile {
@@ -179,8 +184,14 @@ impl ProjectFile {
                 soft_key_layout,
                 last_selected: selected.map(|id| id.value()),
                 object_id_ranges,
+                terminals: TerminalSettings::default(),
             },
         })
+    }
+
+    /// Store the project's terminal profiles and selected targets.
+    pub fn set_terminals(&mut self, terminals: TerminalSettings) {
+        self.settings.terminals = terminals;
     }
 
     /// Load object pool from project file
@@ -224,7 +235,7 @@ impl ProjectFile {
 
     /// Deserialize project from JSON bytes
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let project: Self = serde_json::from_slice(bytes)?;
+        let mut project: Self = serde_json::from_slice(bytes)?;
         if !(1..=PROJECT_FILE_VERSION).contains(&project.version) {
             return Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -260,6 +271,13 @@ impl ProjectFile {
                     message,
                 ))
             })?;
+        project.settings.terminals.repair();
+        project.settings.terminals.validate().map_err(|message| {
+            serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            ))
+        })?;
         Ok(project)
     }
 }
@@ -273,6 +291,7 @@ impl Default for ProjectSettings {
             soft_key_layout: SoftKeyLayout::default(),
             last_selected: None,
             object_id_ranges: ObjectIdRanges::defaults(),
+            terminals: TerminalSettings::default(),
         }
     }
 }

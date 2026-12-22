@@ -31,6 +31,19 @@ pub(super) struct SoftKeys {
     pub error: Option<String>,
 }
 
+impl SoftKeys {
+    /// The page a navigation slot leads to, or `None` when it has no further
+    /// page. A single navigation key cycles through all pages.
+    pub fn page_after(&self, slot: &SlotContent) -> Option<usize> {
+        match slot {
+            SlotContent::Previous => self.page.checked_sub(1),
+            SlotContent::Next if self.navigation == 1 => Some((self.page + 1) % self.pages),
+            SlotContent::Next => Some(self.page + 1).filter(|page| *page < self.pages),
+            _ => None,
+        }
+    }
+}
+
 fn resolve(pool: &ObjectPool, id: u16) -> SlotContent {
     let selection_id = id;
     let mut current = id;

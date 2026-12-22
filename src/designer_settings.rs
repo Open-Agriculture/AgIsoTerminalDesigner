@@ -1,8 +1,10 @@
 //! Application preferences and the project settings window.
 
+use crate::terminal_profiles_ui::{self, TerminalsDraft};
 use ag_iso_stack::object_pool::{vt_version::VtVersion, ObjectType};
 use ag_iso_terminal_designer::{
-    EditorProject, ObjectIdFormat, ObjectIdRanges, SoftKeyArrangement, SoftKeyLayout,
+    terminal::TerminalProfile, EditorProject, ObjectIdFormat, ObjectIdRanges, SoftKeyArrangement,
+    SoftKeyLayout,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,9 @@ pub struct DimensionsDraft {
     pub vt_version: VtVersion,
     pub soft_key_layout: SoftKeyLayout,
     pub object_id_ranges: ObjectIdRanges,
+    pub terminals: TerminalsDraft,
+    /// Scroll to the terminals when the window opens.
+    pub reveal_terminals: bool,
 }
 
 impl DimensionsDraft {
@@ -68,8 +73,55 @@ impl DimensionsDraft {
             vt_version: project.vt_version(),
             soft_key_layout: project.soft_key_layout(),
             object_id_ranges: project.object_id_ranges().clone(),
+            terminals: TerminalsDraft::new(project.terminal_settings()),
+            reveal_terminals: false,
         }
     }
+
+    /// Apply everything as one undo step, or change nothing.
+    pub fn apply(&self, project: &mut EditorProject) -> Result<(), String> {
+        if self.mask == 0 || self.soft_key_width == 0 || self.soft_key_height == 0 {
+            return Err("Project dimensions must be positive.".into());
+        }
+        project
+            .set_project_configuration_with_terminals(
+                self.mask,
+                (self.soft_key_width, self.soft_key_height),
+                self.vt_version,
+                self.soft_key_layout,
+                self.object_id_ranges.clone(),
+                self.terminals.to_settings()?,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    /// What a new terminal starts with: the design's own dimensions, and
+    /// nothing claimed about the hardware.
+    fn new_terminal(&self) -> TerminalProfile {
+        TerminalProfile {
+            name: String::new(),
+            vt_version: u8::from(self.vt_version).clamp(2, 6),
+            mask_size: self.mask.max(1),
+            designator_width: self.soft_key_width.max(1),
+            designator_height: self.soft_key_height.max(1),
+            touchscreen: None,
+            font_sizes: None,
+        }
+    }
+}
+
+/// Wide enough for the terminal table with its buttons.
+const SETTINGS_WIDTH: f32 = 690.0;
+
+/// Height for scrolled window content that leaves `footer` for the buttons.
+/// Without it the buttons are pushed out of windows taller than the screen.
+pub fn height_above_footer(ui: &egui::Ui, footer: f32) -> f32 {
+    (ui.available_height() - footer).max(120.0)
+}
+
+/// The tallest window content that fits the screen with its title bar.
+pub fn max_window_height(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().height() - 80.0).max(200.0)
 }
 
 pub enum SettingsAction {
@@ -96,7 +148,10 @@ pub fn show_project_settings(
     let mut requested_pane = None;
     egui::Window::new("Project Settings")
         .open(open)
-        .default_width(520.0)
+        .default_size([SETTINGS_WIDTH, 640.0])
+        // Sizes remembered from before the terminal table are too narrow for it.
+        .min_width(SETTINGS_WIDTH.min(ctx.content_rect().width() - 40.0))
+        .max_height(max_window_height(ctx))
         .resizable(true)
         .show(ctx, |ui| {
             let Some(project) = project.as_deref() else {
@@ -106,7 +161,9 @@ pub fn show_project_settings(
             let Some(values) = draft.as_mut() else {
                 return;
             };
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            values.terminals.follow(project.terminal_settings());
+            let height = height_above_footer(ui, 56.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 ag_iso_terminal_designer::ui_style::section_heading(ui, "Dimensions");
                 ui.horizontal(|ui| {
                     ui.label("Data/alarm mask");
@@ -183,17 +240,12 @@ pub fn show_project_settings(
                     }
                     Err(error) => { ag_iso_terminal_designer::ui_style::error_text_with_color(ui, &error.to_string(), ui.visuals().warn_fg_color); }
                 }
-                disabled_section(
-                    ui,
-                    "Terminal capabilities",
-                    "Terminal capability profiles are not available yet.",
-                    &[
-                        ("Terminal colour capability", DisabledControl::Choice(&["Not configured"])),
-                        ("Supported fonts and styles", DisabledControl::Configure),
-                        ("Input capabilities", DisabledControl::Configure),
-                        ("Supported object types", DisabledControl::Configure),
-                    ],
-                );
+                if std::mem::take(&mut values.reveal_terminals) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+                ag_iso_terminal_designer::ui_style::section_heading(ui, "Terminals");
+                let new_terminal = values.new_terminal();
+                terminal_profiles_ui::show(ui, &mut values.terminals, new_terminal);
                 disabled_section(
                     ui,
                     "Languages",
@@ -308,17 +360,8 @@ pub fn show_project_settings(
         });
     if apply {
         if let (Some(project), Some(values)) = (project.as_deref_mut(), draft.take()) {
-            if values.mask == 0 || values.soft_key_width == 0 || values.soft_key_height == 0 {
-                *error_message = Some("Project dimensions must be positive.".into());
-                *draft = Some(values);
-            } else if let Err(error) = project.set_project_configuration_with_id_ranges(
-                values.mask,
-                (values.soft_key_width, values.soft_key_height),
-                values.vt_version,
-                values.soft_key_layout,
-                values.object_id_ranges.clone(),
-            ) {
-                *error_message = Some(error.to_string());
+            if let Err(error) = values.apply(project) {
+                *error_message = Some(error);
                 *draft = Some(values);
             } else {
                 *open = false;
@@ -374,4 +417,74 @@ fn disabled_section(
         }
         ui.small(explanation);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ag_iso_terminal_designer::terminal::TerminalSettings;
+
+    fn terminals() -> TerminalSettings {
+        TerminalSettings {
+            custom: vec![],
+            selected: vec!["minimum-vt2".into()],
+        }
+    }
+
+    #[test]
+    fn dimensions_and_terminals_are_applied_together() {
+        let mut project = EditorProject::new_pool();
+        let mut draft = DimensionsDraft::from_project(&project);
+        draft.mask = 480;
+        draft.terminals = TerminalsDraft::new(&terminals());
+        draft.apply(&mut project).unwrap();
+        assert_eq!(project.mask_size, 480);
+        assert_eq!(project.terminal_settings(), &terminals());
+
+        project.undo();
+        assert_ne!(project.mask_size, 480);
+        assert!(project.terminal_settings().is_empty());
+        assert!(!project.undo_available());
+    }
+
+    #[test]
+    fn an_error_in_either_part_changes_nothing() {
+        let mut project = EditorProject::new_pool();
+        project.mark_saved();
+        let revision = project.revision();
+
+        let mut invalid_dimensions = DimensionsDraft::from_project(&project);
+        invalid_dimensions.terminals = TerminalsDraft::new(&terminals());
+        invalid_dimensions.soft_key_width = 0;
+        assert!(invalid_dimensions.apply(&mut project).is_err());
+        invalid_dimensions.soft_key_width = 60;
+        invalid_dimensions.soft_key_layout.keys_per_line = 0;
+        assert!(invalid_dimensions.apply(&mut project).is_err());
+
+        let mut invalid_terminals = DimensionsDraft::from_project(&project);
+        invalid_terminals.mask = 480;
+        invalid_terminals.terminals = TerminalsDraft::new(&TerminalSettings {
+            custom: vec![TerminalProfile {
+                name: "?".into(),
+                ..invalid_terminals.new_terminal()
+            }],
+            selected: vec![],
+        });
+        assert!(invalid_terminals.apply(&mut project).is_err());
+
+        assert_eq!(project.revision(), revision);
+        assert!(!project.is_dirty());
+        assert!(!project.undo_available());
+    }
+
+    #[test]
+    fn new_terminals_start_with_the_design_and_claim_no_hardware() {
+        let mut draft = DimensionsDraft::from_project(&EditorProject::new_pool());
+        (draft.mask, draft.soft_key_width, draft.soft_key_height) = (320, 0, 47);
+        let terminal = draft.new_terminal();
+        assert_eq!(terminal.mask_size, 320);
+        // Zero is refused, so an incomplete draft still gives a usable size.
+        assert_eq!(terminal.designator(), (1, 47));
+        assert_eq!((terminal.touchscreen, terminal.font_sizes), (None, None));
+    }
 }

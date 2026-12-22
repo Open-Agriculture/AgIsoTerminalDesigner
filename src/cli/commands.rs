@@ -1,7 +1,8 @@
 //! Shared readable CLI command definitions, parsing, and edit translation.
 use crate::{
-    cli::editing::{
-        EditAction, EditActionKind, ParameterInput, RelationshipEdit, MAX_EDIT_ACTIONS,
+    cli::{
+        editing::{EditAction, EditActionKind, ParameterInput, RelationshipEdit, MAX_EDIT_ACTIONS},
+        terminals::{TerminalEdit, TerminalValues},
     },
     components::{ComponentParameterKind, ComponentParameterTarget},
     object_properties::PropertyKey,
@@ -95,15 +96,49 @@ pub enum Command {
         #[arg(allow_hyphen_values = true, long, value_delimiter = ',')]
         properties: Vec<String>,
     },
-    /// Validate the current project.
-    Validate,
-    /// Render a mask to a PNG file with the editor's renderer: text, fonts,
-    /// pictures and colours are drawn and hidden containers are left out.
+    /// Validate the current project, or check it on real terminals.
+    Validate {
+        /// Report how the design works on this terminal instead. Repeat for
+        /// more terminals.
+        #[arg(long = "terminal", value_name = "NAME", allow_hyphen_values = true)]
+        terminals: Vec<String>,
+        /// Report on the project's target terminals, or on every terminal when
+        /// none are selected.
+        #[arg(long, conflicts_with = "terminals")]
+        all_terminals: bool,
+    },
+    /// Manage terminal profiles and the project's target terminals.
+    Terminal {
+        #[command(subcommand)]
+        command: TerminalCommand,
+    },
+    /// Render a mask, or one designator, to a PNG file with the editor's
+    /// renderer: text, fonts, pictures and colours are drawn and hidden
+    /// containers are left out.
     /// Masks larger than 600 pixels are scaled down to fit 600×600.
     Preview {
         /// Mask to render (defaults to the Working Set's active mask).
         #[arg(long, allow_hyphen_values = true)]
         mask: Option<String>,
+        /// Render this Key, Working Set or auxiliary function or input at soft
+        /// key designator size instead of a mask.
+        #[arg(
+            long,
+            value_name = "OBJECT",
+            allow_hyphen_values = true,
+            conflicts_with = "mask"
+        )]
+        #[serde(default)]
+        designator: Option<String>,
+        /// Render at this terminal's mask size, designator size and VT version.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        #[serde(default)]
+        terminal: Option<String>,
+        /// Draw the design adapted to the terminal (the default) or unscaled,
+        /// as an unchanged upload would show it.
+        #[arg(long, value_parser = ["adapted", "unscaled"], requires = "terminal")]
+        #[serde(default)]
+        mode: Option<String>,
         #[arg(allow_hyphen_values = true, long)]
         output: PathBuf,
         #[arg(long)]
@@ -190,6 +225,51 @@ pub enum Command {
     Label {
         #[command(subcommand)]
         command: LabelCommand,
+    },
+}
+#[derive(Debug, Subcommand, Clone, serde::Serialize, serde::Deserialize)]
+pub enum TerminalCommand {
+    /// List built-in and custom terminals. `-` marks values a terminal did not
+    /// report.
+    List,
+    /// Show one terminal and what is assumed about it.
+    Show {
+        #[arg(value_name = "NAME", allow_hyphen_values = true)]
+        terminal: String,
+    },
+    /// Add a custom terminal. Give --vt, --mask and --designator, or --from.
+    Add {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+        /// Copy the values that are not given from this terminal.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        from: Option<String>,
+        #[command(flatten)]
+        values: TerminalValues,
+    },
+    /// Change a custom terminal. A renamed terminal stays a target.
+    Edit {
+        #[arg(value_name = "NAME", allow_hyphen_values = true)]
+        terminal: String,
+        #[arg(long, value_name = "NEW_NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        #[command(flatten)]
+        values: TerminalValues,
+    },
+    /// Remove a custom terminal, also from the project's targets.
+    Remove {
+        #[arg(value_name = "NAME", allow_hyphen_values = true)]
+        terminal: String,
+    },
+    /// Make terminals targets of the project.
+    Select {
+        #[arg(value_name = "NAME", required = true)]
+        terminals: Vec<String>,
+    },
+    /// Remove terminals from the project's targets.
+    Deselect {
+        #[arg(value_name = "NAME", required = true)]
+        terminals: Vec<String>,
     },
 }
 #[derive(Debug, Subcommand, Clone, serde::Serialize, serde::Deserialize)]
@@ -1174,6 +1254,24 @@ pub enum ExportCommand {
         header: PathBuf,
         #[arg(long)]
         force: bool,
+    },
+    /// Export the design adapted to one terminal. Fails when errors remain.
+    Terminal {
+        #[arg(value_name = "NAME", allow_hyphen_values = true)]
+        terminal: String,
+        #[arg(allow_hyphen_values = true, long)]
+        output: PathBuf,
+        /// Also write the full adaptation report, even when the export fails.
+        #[arg(allow_hyphen_values = true, long, value_name = "FILE")]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Publish a new directory with an adapted IOP and report per target
+    /// terminal, or for every terminal when none are selected.
+    Terminals {
+        #[arg(allow_hyphen_values = true, long)]
+        output_dir: PathBuf,
     },
 }
 
@@ -2169,6 +2267,10 @@ fn command_edit_actions_now(
         Command::Project {
             command: ProjectCommand::IdRangeReset,
         } => one(EditActionKind::IdRangeReset),
+        Command::Terminal { command } => match terminal_edit(command)? {
+            Some(edit) => one(EditActionKind::Terminal { edit }),
+            None => Ok(None),
+        },
         Command::Placement { command } => match command {
             PlacementCommand::Add {
                 parent,
@@ -3175,6 +3277,48 @@ fn command_edit_actions_now(
         },
         _ => Ok(None),
     }
+}
+
+/// The edit a terminal command makes, or `None` when it only reads.
+fn terminal_edit(command: &TerminalCommand) -> Result<Option<TerminalEdit>, Value> {
+    let edit = match command.clone() {
+        TerminalCommand::List | TerminalCommand::Show { .. } => return Ok(None),
+        TerminalCommand::Add { name, from, values } => {
+            if from.is_none() {
+                values
+                    .new_profile(name.clone())
+                    .map_err(|message| error("INVALID_USAGE", message))?;
+            }
+            TerminalEdit::Add { name, from, values }
+        }
+        TerminalCommand::Edit {
+            terminal,
+            name,
+            values,
+        } => {
+            if name.is_none() && values.is_empty() {
+                return Err(error(
+                    "INVALID_USAGE",
+                    "terminal edit needs at least one value to change",
+                ));
+            }
+            TerminalEdit::Edit {
+                terminal,
+                name,
+                values,
+            }
+        }
+        TerminalCommand::Remove { terminal } => TerminalEdit::Remove { terminal },
+        TerminalCommand::Select { terminals } => TerminalEdit::Select {
+            terminals,
+            selected: true,
+        },
+        TerminalCommand::Deselect { terminals } => TerminalEdit::Select {
+            terminals,
+            selected: false,
+        },
+    };
+    Ok(Some(edit))
 }
 
 fn error(code: &str, message: impl Into<String>) -> Value {

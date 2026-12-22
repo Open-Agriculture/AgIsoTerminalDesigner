@@ -313,7 +313,7 @@ fn is_wide(value: &VtString) -> bool {
     matches!(value, VtString::Encoded { encoded_bytes } if encoded_bytes.starts_with(&[0xFF, 0xFE]))
 }
 
-fn encode_for_consumers(
+pub(crate) fn encode_for_consumers(
     text: &str,
     fonts: &[FontType],
     encoders: &mut HashMap<u8, HashMap<char, u8>>,

@@ -4,11 +4,8 @@ use super::{
     edits::{self, position, CanvasEdit, PlacementTarget},
     geometry::{self, Scene, SceneItem},
 };
-use crate::object_rendering::Colorable;
 use crate::{components::MaterializedProject, EditorProject};
-use ag_iso_stack::object_pool::{
-    object::Object, object_attributes::Point, NullableObjectId, ObjectId,
-};
+use ag_iso_stack::object_pool::{object::Object, NullableObjectId, ObjectId};
 use egui::{Key, Modifiers, Pos2, Rect, Stroke, Vec2};
 use std::collections::HashMap;
 
@@ -52,6 +49,19 @@ pub struct CanvasState {
     preferred_slot: Option<(u16, usize, Option<u16>)>,
     pair_layout: Vec<(u16, Vec2, Rect)>,
     preview: Option<super::preview::PreviewMode>,
+    /// Whether the terminal comparison replaces the design canvas.
+    comparing: bool,
+    pub(super) comparison: super::terminals::TerminalComparison,
+    /// The mask Design showed before the comparison, until Design is back.
+    compared_from: Option<Option<u16>>,
+}
+
+/// What the canvas pane shows. Only `Design` can change the project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasMode {
+    Design,
+    Preview,
+    Terminals,
 }
 
 /// Asks the app to create an object of `object_type` as a child of `parent` at
@@ -157,6 +167,9 @@ impl Default for CanvasState {
             preferred_slot: None,
             pair_layout: Vec::new(),
             preview: None,
+            comparing: false,
+            comparison: Default::default(),
+            compared_from: None,
         }
     }
 }
@@ -999,6 +1012,19 @@ impl CanvasState {
         }
     }
 
+    /// Show the mask and soft keys that contain the selected object.
+    pub fn follow_selection(&mut self, project: &EditorProject, view: &mut MaskViewState) {
+        let Some(selected) = project.get_selected().0 else {
+            return;
+        };
+        let Some(root) = view.navigate(project, selected.value()) else {
+            return;
+        };
+        if let Ok(materialized) = project.materialize_shared() {
+            self.navigate_to_object(project, &materialized, root, selected.value());
+        }
+    }
+
     fn switch_mask(&mut self, mask: Option<u16>) {
         if self.mask == mask {
             return;
@@ -1027,6 +1053,185 @@ impl CanvasState {
         }
     }
 
+    fn mode(&self) -> CanvasMode {
+        if self.preview.is_some() {
+            CanvasMode::Preview
+        } else if self.comparing {
+            CanvasMode::Terminals
+        } else {
+            CanvasMode::Design
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        mode: CanvasMode,
+        project: &EditorProject,
+        materialized: &MaterializedProject,
+        view: &MaskViewState,
+    ) {
+        self.cancel_interaction();
+        self.preview = (mode == CanvasMode::Preview)
+            .then(|| super::preview::PreviewMode::new(project, &materialized.pool, view.focused));
+        self.comparing = mode == CanvasMode::Terminals;
+        if !self.comparing {
+            self.comparison.close();
+        }
+    }
+
+    /// Lay out the shown mask and make the selected placements match it and the
+    /// object selected elsewhere.
+    fn sync_scene(
+        &mut self,
+        project: &EditorProject,
+        materialized: &MaterializedProject,
+        root: u16,
+    ) -> Scene {
+        let scene = geometry::build_page(project, materialized, root, self.softkey_page);
+        let identity = Self::scene_identity(&scene);
+        if !self.scene_identity.is_empty() && self.scene_identity != identity {
+            self.selected = self.reconciled_selection(&scene);
+            self.context.clear();
+            // Keep inspector identity and placement ownership, so an invalidated
+            // occurrence cannot silently become a pool-definition action.
+        }
+        self.remember_scene(&scene);
+        self.selected
+            .retain(|p| scene.items.iter().any(|i| &i.path == p));
+        if !scene.items.iter().any(|i| i.path == self.context) {
+            self.context.clear();
+        }
+        let inspector = project.get_selected().0.map(|i| i.value());
+        if inspector != self.inspector {
+            self.inspector = inspector;
+            self.hierarchy_selected.clear();
+            self.hierarchy_anchor = None;
+            self.hierarchy_selection = None;
+            self.hierarchy_selection_explicit = false;
+            self.selected = scene
+                .items
+                .iter()
+                .filter(|i| self.preferred_slot.is_none_or(|(owner, slot, selected)| {
+                    owner != root || selected != inspector ||
+                        i.path.starts_with(&[super::softkeys::PATH_PREFIX, slot])
+                }))
+                .find(|i| (i.target.is_some() || i.path.first() == Some(&super::softkeys::PATH_PREFIX)) && (Some(i.selection_id) == inspector || inspector.and_then(|id| materialized.source_map.by_object_id.get(&id)).is_some_and(|source| matches!((source, &i.target), (crate::components::MaterializedSource::ComponentNode { instance_id, .. }, Some(PlacementTarget::Component { instance_id: target })) if instance_id == target))))
+                .map(|i| vec![i.path.clone()])
+                .unwrap_or_default();
+            self.placement_owner = self
+                .selected
+                .last()
+                .and_then(|path| {
+                    scene
+                        .items
+                        .iter()
+                        .find(|item| &item.path == path && item.target.is_some())
+                })
+                .map(|item| item.selection_id);
+        }
+        scene
+    }
+
+    /// The terminal comparison. Its mask, page of soft keys and selected
+    /// placement are those of the canvas, so edits elsewhere in the editor
+    /// always act on what is shown.
+    fn show_comparison(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &EditorProject,
+        materialized: &MaterializedProject,
+        view: &mut MaskViewState,
+    ) {
+        let root = super::terminals::focused_mask(&materialized.pool, view);
+        self.compared_from.get_or_insert(self.mask);
+        self.switch_mask(root);
+        if let Some(root) = root {
+            let page = self.pages.get(&root).map_or(0, |page| page.1);
+            let keys = super::softkeys::build(project, &materialized.pool, root, page);
+            self.pages.insert(root, (keys.mask_id, keys.page));
+            self.softkey_mask = keys.mask_id;
+            self.softkey_page = keys.page;
+        }
+        self.revision = project.revision();
+        self.sync_scene(project, materialized, root.unwrap_or(u16::MAX));
+        let outcome = self.comparison.show(
+            ui,
+            project,
+            &materialized.pool,
+            view,
+            self.softkey_page,
+            &self.selected,
+        );
+        if outcome.page != self.softkey_page {
+            self.change_softkey_page(outcome.page);
+            ui.ctx().request_repaint();
+        }
+        if let Some(picked) = outcome.picked {
+            if let Some(root) = root.filter(|_| picked.path.is_some()) {
+                // Without a focused mask, the editor would continue on the
+                // first mask that has the object.
+                view.focus(root);
+            }
+            self.pick(project, materialized, &picked);
+            ui.ctx().request_repaint();
+        }
+        if outcome.show_in_design {
+            if let Some(root) = root {
+                view.focus(root);
+            }
+            if self.selected.is_empty() {
+                // Look for a placement of the object on the design canvas.
+                self.inspector = None;
+            }
+            self.set_mode(CanvasMode::Design, project, materialized, view);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Select what was picked in the comparison, at exactly that place. A
+    /// picture or menu can be older than the project: then the place is unknown,
+    /// and the object may be gone.
+    fn pick(
+        &mut self,
+        project: &EditorProject,
+        materialized: &MaterializedProject,
+        picked: &super::terminals::Picked,
+    ) {
+        let exists = ObjectId::new(picked.object)
+            .is_ok_and(|id| materialized.pool.object_by_id(id).is_some());
+        if !exists {
+            return;
+        }
+        let path = picked
+            .path
+            .as_ref()
+            .filter(|_| picked.state == super::terminals::state(project));
+        let scene = geometry::build_page(
+            project,
+            materialized,
+            self.mask.unwrap_or(u16::MAX),
+            self.softkey_page,
+        );
+        // Objects of a component are placed by its instance.
+        self.selected = path
+            .into_iter()
+            .filter_map(|path| {
+                scene
+                    .items
+                    .iter()
+                    .filter(|item| !item.path.is_empty() && path.starts_with(&item.path))
+                    .max_by_key(|item| item.path.len())
+            })
+            .map(|item| item.path.clone())
+            .collect();
+        self.context.clear();
+        self.sync_selection(project, &scene);
+        self.inspector = Some(picked.object);
+        project
+            .get_mut_selected()
+            .set(NullableObjectId::new(picked.object));
+    }
+
     fn show_frame(
         &mut self,
         ui: &mut egui::Ui,
@@ -1035,29 +1240,26 @@ impl CanvasState {
         view: &mut MaskViewState,
         captions: bool,
     ) {
-        let mut enter_preview = false;
-        let mut leave_preview = false;
+        let mode = self.mode();
+        let mut requested = mode;
         ui.horizontal(|ui| {
-            leave_preview = ui
-                .selectable_label(self.preview.is_none(), "Design")
-                .clicked();
-            enter_preview = ui
-                .selectable_label(self.preview.is_some(), "Preview")
-                .clicked();
+            for (choice, label) in [
+                (CanvasMode::Design, "Design"),
+                (CanvasMode::Preview, "Preview"),
+                (CanvasMode::Terminals, "Terminals"),
+            ] {
+                ui.selectable_value(&mut requested, choice, label);
+            }
         });
-        if leave_preview {
-            self.preview = None;
-        }
-        if enter_preview && self.preview.is_none() {
-            self.cancel_interaction();
-            self.preview = Some(super::preview::PreviewMode::new(
-                project,
-                &materialized.pool,
-                view.focused,
-            ));
+        if requested != mode {
+            self.set_mode(requested, project, materialized, view);
         }
         if let Some(preview) = &mut self.preview {
             preview.show(ui, project, &materialized.pool);
+            return;
+        }
+        if self.comparing {
+            self.show_comparison(ui, project, materialized, view);
             return;
         }
         let frame_revision = project.revision();
@@ -1108,7 +1310,12 @@ impl CanvasState {
             self.pair_layout.clone_from(&pairs);
         }
         let focused_mask = view.focused.filter(|id| view.visible.contains(id));
-        let navigating_mask = focused_mask.is_some() && self.mask != focused_mask;
+        let returns_to_another = self
+            .compared_from
+            .take()
+            .is_some_and(|mask| mask != focused_mask);
+        let navigating_mask =
+            focused_mask.is_some() && (self.mask != focused_mask || returns_to_another);
         self.switch_mask(focused_mask);
         if let Some(root) = self.mask {
             let (linked, page) = self.pages[&root];
@@ -1161,48 +1368,7 @@ impl CanvasState {
                 softkeys = super::softkeys::build(project, &materialized.pool, root, page);
             }
         }
-        let mut scene = geometry::build_page(project, materialized, root, self.softkey_page);
-        let identity = Self::scene_identity(&scene);
-        if !self.scene_identity.is_empty() && self.scene_identity != identity {
-            self.selected = self.reconciled_selection(&scene);
-            self.context.clear();
-            // Keep inspector identity and placement ownership, so an invalidated
-            // occurrence cannot silently become a pool-definition action.
-        }
-        self.remember_scene(&scene);
-        self.selected
-            .retain(|p| scene.items.iter().any(|i| &i.path == p));
-        if !scene.items.iter().any(|i| i.path == self.context) {
-            self.context.clear();
-        }
-        let inspector = project.get_selected().0.map(|i| i.value());
-        if inspector != self.inspector {
-            self.inspector = inspector;
-            self.hierarchy_selected.clear();
-            self.hierarchy_anchor = None;
-            self.hierarchy_selection = None;
-            self.hierarchy_selection_explicit = false;
-            self.selected = scene
-                .items
-                .iter()
-                .filter(|i| self.preferred_slot.is_none_or(|(owner, slot, selected)| {
-                    owner != root || selected != inspector ||
-                        i.path.starts_with(&[super::softkeys::PATH_PREFIX, slot])
-                }))
-                .find(|i| (i.target.is_some() || i.path.first() == Some(&super::softkeys::PATH_PREFIX)) && (Some(i.selection_id) == inspector || inspector.and_then(|id| materialized.source_map.by_object_id.get(&id)).is_some_and(|source| matches!((source, &i.target), (crate::components::MaterializedSource::ComponentNode { instance_id, .. }, Some(PlacementTarget::Component { instance_id: target })) if instance_id == target))))
-                .map(|i| vec![i.path.clone()])
-                .unwrap_or_default();
-            self.placement_owner = self
-                .selected
-                .last()
-                .and_then(|path| {
-                    scene
-                        .items
-                        .iter()
-                        .find(|item| &item.path == path && item.target.is_some())
-                })
-                .map(|item| item.selection_id);
-        }
+        let mut scene = self.sync_scene(project, materialized, root);
         let mut items = self.selection(&scene);
         let mut commands = vec![];
         self.toolbar(ui, project, &scene, &items, &mut commands);
@@ -1385,18 +1551,9 @@ impl CanvasState {
                     .iter()
                     .find(|slot| slot.rect.contains(pool_pos))
                 {
-                    let page = match slot.content {
-                        super::softkeys::SlotContent::Previous => {
-                            self.softkey_page.saturating_sub(1)
-                        }
-                        super::softkeys::SlotContent::Next if softkeys.navigation == 1 => {
-                            (self.softkey_page + 1) % softkeys.pages
-                        }
-                        super::softkeys::SlotContent::Next => {
-                            (self.softkey_page + 1).min(softkeys.pages - 1)
-                        }
-                        _ => self.softkey_page,
-                    };
+                    let page = softkeys
+                        .page_after(&slot.content)
+                        .unwrap_or(self.softkey_page);
                     if page != self.softkey_page {
                         self.change_softkey_page(page);
                         ui.ctx().request_repaint();
@@ -1718,13 +1875,11 @@ impl CanvasState {
             );
             let page = self.pages.get(&pair_root).map(|p| p.1).unwrap_or(0);
             let pair_keys = super::softkeys::build(project, &display.pool, pair_root, page);
-            self.paint_pair(
+            super::stage::paint_mask(
                 ui,
-                project,
-                display,
+                geometry::Surface::design(project, &display.pool),
                 pair_root,
                 viewport,
-                mask_rect,
                 pair_transform,
                 &pair_keys,
             );
@@ -2048,143 +2203,6 @@ impl CanvasState {
         if project.revision() != frame_revision {
             ui.ctx().request_repaint();
         }
-    }
-
-    fn paint_pair(
-        &self,
-        ui: &mut egui::Ui,
-        project: &EditorProject,
-        display: &MaterializedProject,
-        root: u16,
-        viewport: Rect,
-        mask_rect: Rect,
-        transform: egui::emath::TSTransform,
-        softkeys: &super::softkeys::SoftKeys,
-    ) {
-        let render_scale_id = egui::Id::new("vt_render_scale");
-        let previous_scale = ui.ctx().data_mut(|data| {
-            let previous = data.get_temp::<f32>(render_scale_id);
-            data.insert_temp(render_scale_id, transform.scaling);
-            previous
-        });
-        let workspace_painter = ui.painter().with_clip_rect(viewport);
-        let mask_fill = ui.visuals().extreme_bg_color;
-        let mask_screen_rect = transform * mask_rect;
-        workspace_painter.rect_filled(mask_screen_rect.intersect(viewport), 1.0, mask_fill);
-        workspace_painter.rect_stroke(
-            mask_screen_rect,
-            1.0,
-            ui.visuals().widgets.noninteractive.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt(("mask_objects", root))
-                .max_rect(mask_rect),
-        );
-        child.set_clip_rect(
-            (transform.inverse() * viewport.intersect(ui.clip_rect())).intersect(mask_rect),
-        );
-        child.disable();
-        child.set_opacity(1.0);
-        child.with_visual_transform(transform, |child| {
-            if let Some(object) = ObjectId::new(root)
-                .ok()
-                .and_then(|id| display.pool.object_by_id(id))
-            {
-                crate::object_rendering::render_object_with_settings(
-                    child,
-                    &display.pool,
-                    object,
-                    Point::default(),
-                    project.vt_version,
-                    project.soft_key_size(),
-                );
-            }
-        });
-        if softkeys.rect.is_positive() {
-            workspace_painter.rect_filled(
-                transform * softkeys.rect,
-                0.0,
-                crate::effective_colour::colour(&display.pool, softkeys.background).convert(),
-            );
-        }
-        for slot in &softkeys.slots {
-            let rect = transform * slot.rect;
-            workspace_painter.rect_stroke(
-                rect,
-                0.0,
-                ui.visuals().widgets.noninteractive.bg_stroke,
-                egui::StrokeKind::Outside,
-            );
-            match slot.content {
-                super::softkeys::SlotContent::Key { id, .. } => {
-                    let mut key_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(("softkey", root, slot.index))
-                            .max_rect(slot.rect),
-                    );
-                    key_ui.set_clip_rect(
-                        (transform.inverse() * viewport.intersect(ui.clip_rect()))
-                            .intersect(slot.rect),
-                    );
-                    key_ui.disable();
-                    key_ui.set_opacity(1.0);
-                    key_ui.with_visual_transform(transform, |key_ui| {
-                        if let Some(object) = ObjectId::new(id)
-                            .ok()
-                            .and_then(|id| display.pool.object_by_id(id))
-                        {
-                            crate::object_rendering::render_object_with_settings(
-                                key_ui,
-                                &display.pool,
-                                object,
-                                Point::default(),
-                                project.vt_version,
-                                project.soft_key_size(),
-                            );
-                        }
-                    });
-                }
-                super::softkeys::SlotContent::Previous | super::softkeys::SlotContent::Next => {
-                    workspace_painter.rect_filled(rect, 0.0, ui.visuals().widgets.inactive.bg_fill);
-                    let previous = matches!(slot.content, super::softkeys::SlotContent::Previous);
-                    let enabled = if previous {
-                        softkeys.page > 0
-                    } else {
-                        softkeys.navigation == 1 || softkeys.page + 1 < softkeys.pages
-                    };
-                    workspace_painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        if previous { "◀" } else { "▶" },
-                        egui::FontId::proportional(18.0 * self.zoom),
-                        if enabled {
-                            ui.visuals().text_color()
-                        } else {
-                            ui.visuals().weak_text_color()
-                        },
-                    );
-                }
-                super::softkeys::SlotContent::Invalid => {
-                    workspace_painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Invalid key",
-                        egui::FontId::proportional(10.0 * self.zoom),
-                        crate::ui_style::palette(ui).error,
-                    );
-                }
-                super::softkeys::SlotContent::Empty => {}
-            }
-        }
-        ui.ctx().data_mut(|data| {
-            if let Some(scale) = previous_scale {
-                data.insert_temp(render_scale_id, scale);
-            } else {
-                data.remove::<f32>(render_scale_id);
-            }
-        });
     }
 
     fn change_softkey_page(&mut self, page: usize) {

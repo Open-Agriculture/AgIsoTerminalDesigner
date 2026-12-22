@@ -129,6 +129,26 @@ struct Glyph {
     advance: f32,
 }
 
+/// Lines of `text` in cells `cell_width` wide, as the preview lays them out.
+/// `width` is the box width; it only matters when `wrap` is on.
+pub(crate) fn fixed_lines(
+    text: &str,
+    width: u16,
+    cell_width: u8,
+    wrap: bool,
+    wrap_on_hyphen: bool,
+    alignment: HorizontalAlignment,
+) -> Vec<Vec<char>> {
+    layout(
+        controls(text),
+        f32::from(width),
+        wrap,
+        wrap_on_hyphen,
+        alignment,
+        |_| f32::from(cell_width),
+    )
+}
+
 /// Whether the current value of a fixed-cell Output String exceeds its box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextClipping {
