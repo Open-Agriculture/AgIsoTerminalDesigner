@@ -10,6 +10,7 @@ const CLIPPED: &str = "TERMINAL_TEXT_CLIPPED";
 const CAPACITY: &str = "TERMINAL_TEXT_CAPACITY";
 const LIST_ITEM: &str = "TERMINAL_LIST_ITEM_CLIPPED";
 const TOO_LONG: &str = "TERMINAL_STRING_TOO_LONG";
+const FONT_SIZE: &str = "TERMINAL_FONT_SIZE_UNSUPPORTED";
 
 fn diagnose(fixture: &Fixture) -> Vec<TerminalDiagnostic> {
     text_diagnostics(
@@ -543,4 +544,40 @@ fn list_items_larger_than_their_list_are_clipped() {
     only(&list((50, 19), &[22], &[]), LIST_ITEM);
     let put = [0xB1, 20, 0, 0, 21, 0, 0xFF, 0xFF];
     only(&list((50, 19), &[], &put), LIST_ITEM);
+}
+
+#[test]
+fn fixed_sizes_the_terminal_lacks_are_reported() {
+    let change = |size, style| [0xAA, FONT as u8, 0, 0, size, 0, style, 255];
+    let mut fixture = Fixture::new([
+        text((200, 40), "Hi"),
+        // 16x16 and 24x32, then 6x8 and a height of 12 pixels.
+        commands(3, &[&change(4, 0)]),
+        commands(4, &[&[0xAF, FONT as u8, 0, 2, 6, 0, 0, 0]]),
+        commands(5, &[&change(0, 0)]),
+        commands(6, &[&change(12, 0x80)]),
+    ]);
+    // Unknown font support assumes every size.
+    assert!(with_code(&fixture, FONT_SIZE).is_empty());
+
+    fixture.profile.font_sizes = Some(vec![NonProportionalFontSize::Px16x16]);
+    let found = with_code(&fixture, FONT_SIZE);
+    let objects: Vec<Vec<u16>> = found
+        .iter()
+        .map(|finding| finding.objects.iter().map(|object| object.id).collect())
+        .collect();
+    // Macro 6 makes the font proportional, so only sizes that cannot be a
+    // height count for Macro 4.
+    assert_eq!(objects, [vec![FONT], vec![FONT, 4]]);
+    assert_eq!(
+        found[0].message,
+        "This terminal does not have font size 12x16"
+    );
+    assert_eq!(
+        found[1].message,
+        "Macro 4 sets font size 24x32, which this terminal does not have"
+    );
+    assert!(found
+        .iter()
+        .all(|finding| finding.severity == ValidationSeverity::Warning));
 }

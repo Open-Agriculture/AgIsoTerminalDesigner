@@ -535,6 +535,26 @@ fn findings_that_adaptation_resolves_ask_for_the_adapted_design() {
 }
 
 #[test]
+fn font_sizes_a_terminal_lacks_are_reported_even_when_they_scale_exactly() {
+    const CODE: &str = "TERMINAL_FONT_SIZE_UNSUPPORTED";
+    // Half of the mask font's 16x24 is a size this terminal has.
+    let mut terminal = custom(4, 240, (60, 60));
+    let evaluation = evaluate(pool(), &terminal);
+    assert!(!has(&evaluation, CODE, DesignStage::Unscaled, MASK_FONT));
+
+    terminal.profile.font_sizes = Some(vec![NonProportionalFontSize::Px8x12]);
+    let evaluation = evaluate(pool(), &terminal);
+    assert_eq!(errors(&evaluation), Vec::<String>::new());
+    for font in [MASK_FONT, KEY_FONT] {
+        assert!(has(&evaluation, CODE, DesignStage::Unscaled, font));
+        assert!(!has(&evaluation, CODE, DesignStage::Adapted, font));
+    }
+    let guidance = unscaled_guidance(&evaluation, MASK_FONT, "16x24");
+    assert_eq!(guidance.len(), 1);
+    assert!(guidance[0].contains("Upload the adapted pool"));
+}
+
+#[test]
 fn only_unknown_capabilities_ask_for_a_custom_profile() {
     let asks = |terminal: &TerminalEntry| {
         let evaluation = evaluate(pool(), terminal);

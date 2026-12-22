@@ -50,6 +50,7 @@ pub(crate) fn text_diagnostics(
         view: &view,
         design,
         version: profile.vt_version(),
+        font_sizes: profile.usable_font_sizes(),
         stage,
     };
     let mut diagnostics = Vec::new();
@@ -69,6 +70,7 @@ pub(crate) fn text_diagnostics(
             Object::StringVariable(variable) => {
                 diagnostics.extend(context.string_length(variable.id.value(), &variable.value));
             }
+            Object::FontAttributes(font) => diagnostics.extend(context.font_sizes(font)),
             // Next to a variable, the object's own text is not stored.
             Object::InputString(string) if string.variable_reference.0.is_none() => {
                 diagnostics.extend(context.string_length(string.id.value(), &string.value));
@@ -86,6 +88,8 @@ struct Context<'a> {
     view: &'a PoolView<'a>,
     design: &'a ReferenceDesign<'a>,
     version: VtVersion,
+    /// The fixed sizes the terminal has.
+    font_sizes: Vec<NonProportionalFontSize>,
     stage: DesignStage,
 }
 
@@ -162,6 +166,55 @@ impl Context<'_> {
         }
         self.clipped_text(text_box, font)
             .or_else(|| self.capacity(text_box, cell, font.font_type))
+    }
+
+    /// Fixed sizes that the terminal does not have: the font's own, and those
+    /// that Macros set.
+    fn font_sizes(&self, font: &FontAttributes) -> Vec<TerminalDiagnostic> {
+        let own = match font.font_size {
+            FontSize::NonProportional(size) => Some((size, None)),
+            FontSize::Proportional(_) => None,
+        };
+        let id = font.id.value();
+        let set = self.view.commands_on(id, 0xAA).map(|command| {
+            let mode = FontMode::from_style(command.bytes[6]);
+            (mode, command)
+        });
+        let changed = self
+            .view
+            .attribute_changes(id, 2)
+            .map(|command| (self.font_mode(font), command));
+        let by_macros = set.chain(changed).filter_map(|(mode, command)| {
+            let size = texts::size_in_mode(mode, command.bytes[4])?;
+            Some((size, Some(command.macro_id)))
+        });
+        own.into_iter()
+            .chain(by_macros)
+            .filter(|(size, _)| !self.font_sizes.contains(size))
+            .map(|(size, macro_id)| {
+                let name = font_size_name(size);
+                let message = match macro_id {
+                    Some(id) => format!(
+                        "{} sets font size {name}, which this terminal does not have",
+                        self.macro_name(id)
+                    ),
+                    None => format!("This terminal does not have font size {name}"),
+                };
+                let diagnostic = self
+                    .warning(
+                        "TERMINAL_FONT_SIZE_UNSUPPORTED",
+                        DiagnosticCategory::Compatibility,
+                        message,
+                    )
+                    .object(self.design.identity(id))
+                    .measure("font", name)
+                    .guidance("Use a font size this terminal has.");
+                match macro_id {
+                    Some(id) => diagnostic.object(self.design.identity(id)),
+                    None => diagnostic,
+                }
+            })
+            .collect()
     }
 
     fn known_texts(&self, text_box: &TextBox<'_>, font_type: FontType) -> Vec<(String, Source)> {
