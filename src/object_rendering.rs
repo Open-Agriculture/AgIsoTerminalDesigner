@@ -19,6 +19,7 @@ use ag_iso_stack::object_pool::Colour;
 use ag_iso_stack::object_pool::ObjectPool;
 use ag_iso_stack::object_pool::ObjectRef;
 use eframe::egui;
+use eframe::egui::emath::TSTransform;
 use eframe::egui::Color32;
 use eframe::egui::TextWrapMode;
 use eframe::egui::UiBuilder;
@@ -290,6 +291,39 @@ impl RenderableObject for Object {
     }
 }
 
+/// Paint in terminal pixels, shown on screen through `transform`. Unlike with
+/// `Ui::with_visual_transform` alone, objects react where they are shown.
+pub(crate) fn with_shown_transform(
+    ui: &mut egui::Ui,
+    transform: TSTransform,
+    paint: impl FnOnce(&mut egui::Ui),
+) {
+    let id = shown_transform_id();
+    ui.data_mut(|data| data.insert_temp(id, transform));
+    ui.with_visual_transform(transform, paint);
+    ui.data_mut(|data| data.remove::<TSTransform>(id));
+}
+
+fn shown_transform_id() -> egui::Id {
+    egui::Id::new("vt_shown_transform")
+}
+
+/// Interact with an area given in terminal pixels.
+fn interact_shown(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    sense: egui::Sense,
+) -> egui::Response {
+    let Some(transform) = ui.data(|data| data.get_temp::<TSTransform>(shown_transform_id())) else {
+        return ui.interact(rect, id, sense);
+    };
+    let clip = transform * ui.clip_rect();
+    let mut shown = ui.new_child(UiBuilder::new());
+    shown.set_clip_rect(clip);
+    shown.interact(transform * rect, id, sense)
+}
+
 fn preview_activation(ui: &mut egui::Ui, object: &Object, position: Point<i16>) {
     use ag_iso_stack::object_pool::object_attributes::Event;
     let Some(session) = preview_session(ui) else {
@@ -312,7 +346,7 @@ fn preview_activation(ui: &mut egui::Ui, object: &Object, position: Point<i16>) 
         position.x,
         position.y,
     ));
-    let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+    let response = interact_shown(ui, rect, id, egui::Sense::click_and_drag());
     let pressed = response.is_pointer_button_down_on();
     let previous = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<bool>(id).unwrap_or(false);
@@ -460,11 +494,8 @@ impl RenderableObject for Button {
         let face_inset = crate::button_geometry::face_inset(self, vt_version);
         let face_rect = rect.shrink(face_inset);
 
-        let response = ui.interact(
-            face_rect,
-            ui.id().with(self.id.value()),
-            egui::Sense::click(),
-        );
+        let id = ui.id().with(self.id.value());
+        let response = interact_shown(ui, face_rect, id, egui::Sense::click());
 
         let is_pressed_state = latched
             || (response.is_pointer_button_down_on() && !latchable)
@@ -945,7 +976,7 @@ impl RenderableObject for OutputString {
 }
 
 /// ISO 11783-6 B.8.4/B.9.3: apply the signed offset before scaling.
-fn format_number(
+pub(crate) fn format_number(
     raw: u32,
     offset: i32,
     scale: f32,
@@ -1147,6 +1178,23 @@ impl RenderableObject for OutputRectangle {
     }
 }
 
+/// Screen pixels per terminal pixel.
+fn screen_scale(ui: &egui::Ui) -> f32 {
+    let shown = ui.data(|data| {
+        data.get_temp::<f32>(egui::Id::new("vt_render_scale"))
+            .or_else(|| Some(data.get_temp::<TSTransform>(shown_transform_id())?.scaling))
+    });
+    shown.unwrap_or(1.0) * ui.ctx().pixels_per_point()
+}
+
+/// `rect` moved to where it leaves `bounds` as little as possible.
+fn moved_inside(rect: egui::Rect, bounds: egui::Rect) -> egui::Rect {
+    rect.translate(
+        (bounds.min - rect.min).max(egui::Vec2::ZERO)
+            - (rect.max - bounds.max).max(egui::Vec2::ZERO),
+    )
+}
+
 /// Paint square-brush borders and even-odd interiors. All border footprints,
 /// including skipped and suppressed strokes, are excluded from the fill.
 pub(crate) fn paint_shape(
@@ -1161,18 +1209,30 @@ pub(crate) fn paint_shape(
     if !clip.is_positive() {
         return;
     }
-    let painter = ui.painter().with_clip_rect(clip);
     let line_colour = crate::effective_colour::colour(pool, line.line_colour).convert();
+    // A line thinner than a screen pixel could fall between two of them. Show
+    // it thicker, towards the inside of the shape; the fill stays as it is.
+    let width = f32::from(line.line_width);
+    let screen_pixel = 1.0 / screen_scale(ui);
+    // Zooming out and back in can leave the scale just below 1.
+    let shown_width = width.max((screen_pixel - 0.001).ceil());
+    let shown_clip = if width > 0.0 && shown_width > width {
+        let size = clip.size().max(egui::Vec2::splat(shown_width));
+        let around = egui::Rect::from_center_size(clip.center(), size);
+        moved_inside(around, ui.clip_rect()).intersect(ui.clip_rect())
+    } else {
+        clip
+    };
     // Mesh quads avoid antialiased seams between scanlines after fractional
     // canvas scaling.
     let mut fill_mesh = egui::Mesh::default();
     let mut border_mesh = egui::Mesh::default();
-    let y_start = clip.top().floor() as i32;
-    let y_end = clip.bottom().ceil() as i32;
+    let y_start = shown_clip.top().floor() as i32;
+    let y_end = shown_clip.bottom().ceil() as i32;
     // Keep all brush footprints, including skipped line-art bits, so fill
     // never leaks into the border (4.6.21). Restrict work to visible rows.
     let mut borders = vec![Vec::<(f32, f32, bool)>::new(); (y_end - y_start) as usize];
-    let width = f32::from(line.line_width);
+    let mut shown = (shown_width > width).then(|| borders.clone());
     let mut distance = 0.0;
     if width > 0.0 {
         for (edge_index, pair) in points.windows(2).enumerate() {
@@ -1186,18 +1246,36 @@ pub(crate) fn paint_shape(
                 continue;
             }
             let edge_visible = suppressed_edges & (1 << (edge_index % 4)) == 0;
-            let mut stamp = |point: egui::Pos2, visible: bool| {
-                let brush = egui::Rect::from_center_size(point, egui::vec2(width, width));
+            let mark = |rows: &mut [Vec<(f32, f32, bool)>], brush: egui::Rect, visible: bool| {
                 for y in (brush.top().floor() as i32).max(y_start)
                     ..(brush.bottom().ceil() as i32).min(y_end)
                 {
                     if y as f32 + 0.5 >= brush.top() && (y as f32 + 0.5) < brush.bottom() {
-                        borders[(y - y_start) as usize].push((
-                            brush.left(),
-                            brush.right(),
-                            visible,
-                        ));
+                        rows[(y - y_start) as usize].push((brush.left(), brush.right(), visible));
                     }
+                }
+            };
+            // Dots keep their gaps: along the line they only grow to a screen
+            // pixel.
+            let along = if line.line_art == 0xffff {
+                shown_width
+            } else {
+                width.max(screen_pixel)
+            };
+            let shown_size = if delta.x.abs() >= delta.y.abs() {
+                egui::vec2(along, shown_width)
+            } else {
+                egui::vec2(shown_width, along)
+            };
+            let mut stamp = |point: egui::Pos2, visible: bool| {
+                let brush = egui::Rect::from_center_size(point, egui::Vec2::splat(width));
+                mark(&mut borders, brush, visible);
+                // Only what the terminal shows gets thicker, not a line that
+                // just touches the clip from outside.
+                let inside = brush.intersect(clip).is_positive();
+                if let Some(shown) = shown.as_mut().filter(|_| inside) {
+                    let brush = egui::Rect::from_center_size(point, shown_size);
+                    mark(shown, moved_inside(brush, shown_clip), visible);
                 }
             };
             // The hypothetical solid border bounds the fill even for skipped
@@ -1260,7 +1338,8 @@ pub(crate) fn paint_shape(
         .unwrap_or(egui::Pos2::ZERO);
     for y in y_start..y_end {
         let row = &borders[(y - y_start) as usize];
-        if solid.is_some() || pattern.is_some() {
+        let is_filled = (y as f32) < clip.bottom() && y as f32 + 1.0 > clip.top();
+        if is_filled && (solid.is_some() || pattern.is_some()) {
             let sample_y = y as f32 + 0.5;
             let mut crossings = Vec::new();
             for edge in points.windows(2) {
@@ -1327,6 +1406,9 @@ pub(crate) fn paint_shape(
             }
         }
         // Coalesce brush footprints into runs to keep the shape count small.
+        let row = shown
+            .as_ref()
+            .map_or(row, |rows| &rows[(y - y_start) as usize]);
         let mut visible: Vec<_> = row
             .iter()
             .filter(|(_, _, visible)| *visible)
@@ -1354,11 +1436,11 @@ pub(crate) fn paint_shape(
             }
         }
     }
-    if !fill_mesh.is_empty() {
-        painter.add(egui::Shape::mesh(fill_mesh));
-    }
-    if !border_mesh.is_empty() {
-        painter.add(egui::Shape::mesh(border_mesh));
+    for (mesh, clip) in [(fill_mesh, clip), (border_mesh, shown_clip)] {
+        if !mesh.is_empty() {
+            let painter = ui.painter().with_clip_rect(clip);
+            painter.add(egui::Shape::mesh(mesh));
+        }
     }
 }
 
@@ -1909,6 +1991,199 @@ mod rendering_tests {
         // The path endpoints are inset by half the 2px brush, whose complete
         // footprint restores the polygon's full 10px enclosing extent.
         assert_eq!(bounds.size(), egui::vec2(10.0, 10.0));
+    }
+
+    #[test]
+    fn thin_lines_stay_visible_at_every_zoom() {
+        let mut line = crate::default_object(ObjectType::LineAttributes);
+        line.mut_id().set_value(2).unwrap();
+        let mut fill = crate::default_object(ObjectType::FillAttributes);
+        fill.mut_id().set_value(3).unwrap();
+        let attributes = |colour| crate::effective_colour::colour(&ObjectPool::new(), colour);
+        let (red, blue) = (attributes(12).convert(), attributes(9).convert());
+        for width in [1, 2] {
+            if let Object::LineAttributes(line) = &mut line {
+                (line.line_width, line.line_colour, line.line_art) = (width, 12, 0xffff);
+            }
+            if let Object::FillAttributes(fill) = &mut fill {
+                (fill.fill_type, fill.fill_colour) = (2, 9);
+            }
+            let mut pool = ObjectPool::default();
+            pool.add(line.clone());
+            pool.add(fill.clone());
+            let mut frame = crate::default_object(ObjectType::OutputRectangle);
+            if let Object::OutputRectangle(frame) = &mut frame {
+                (frame.width, frame.height, frame.line_suppression) = (200, 100, 0);
+                frame.line_attributes = NullableObjectId::new(2);
+                frame.fill_attributes = NullableObjectId::new(3);
+            }
+            // As high as its own line, so there is no inside to grow into.
+            let mut underline = crate::default_object(ObjectType::OutputLine);
+            if let Object::OutputLine(line) = &mut underline {
+                (line.width, line.height) = (200, width.into());
+                line.line_attributes = NullableObjectId::new(2);
+            }
+            for step in 0..40 {
+                let zoom = 0.2 + 0.05 * (step % 20) as f32;
+                let offset = egui::vec2(0.13, 0.29) * step as f32;
+                let transform = TSTransform::new(offset, zoom);
+                let image =
+                    crate::graphics_context_raster::rasterize_paint(260, 260, 1 << 17, |ui| {
+                        with_shown_transform(ui, transform, |ui| {
+                            frame.render(ui, &pool, Point { x: 10, y: 10 });
+                            underline.render(ui, &pool, Point { x: 10, y: 150 });
+                        });
+                    })
+                    .unwrap();
+                let at = |x: f32, y: f32| {
+                    let pos = transform * egui::pos2(x, y);
+                    image[(pos.x as usize, pos.y as usize)]
+                };
+                // Look for a line in the direction across it.
+                let reach = 4.0 / zoom.min(1.0);
+                let crosses = |x: f32, y: f32, dx: f32, dy: f32| {
+                    (-20..=20).any(|i| {
+                        let distance = reach * i as f32 / 20.0;
+                        at((x + dx * distance).max(0.0), (y + dy * distance).max(0.0)) == red
+                    })
+                };
+                let context = format!("width {width}, zoom {zoom}, offset {offset}");
+                assert!(crosses(10.0, 60.0, 1.0, 0.0), "left, {context}");
+                assert!(crosses(210.0, 60.0, 1.0, 0.0), "right, {context}");
+                assert!(crosses(110.0, 10.0, 0.0, 1.0), "top, {context}");
+                assert!(crosses(110.0, 110.0, 0.0, 1.0), "bottom, {context}");
+                assert!(crosses(110.0, 150.0, 0.0, 1.0), "underline, {context}");
+                assert_eq!(at(110.0, 60.0), blue, "{context}");
+            }
+        }
+    }
+
+    /// Whether each pixel of a 160×160 image is in the line colour, for
+    /// `object` at (10, 10) in line attributes 2: one pixel wide, with
+    /// `line_art`.
+    fn line_pixels(object: &Object, line_art: u16, transform: TSTransform) -> Vec<Vec<bool>> {
+        let mut line = crate::default_object(ObjectType::LineAttributes);
+        line.mut_id().set_value(2).unwrap();
+        if let Object::LineAttributes(line) = &mut line {
+            (line.line_width, line.line_colour, line.line_art) = (1, 12, line_art);
+        }
+        let mut child = object.clone();
+        child.mut_id().set_value(4).unwrap();
+        let mut pool = ObjectPool::default();
+        let red = crate::effective_colour::colour(&pool, 12).convert();
+        pool.add(line);
+        pool.add(child);
+        // A container of 100×40 whose child starts one pixel outside it.
+        let mut frame = crate::default_object(ObjectType::Container);
+        if let Object::Container(frame) = &mut frame {
+            (frame.width, frame.height, frame.hidden) = (100, 40, false);
+            frame.object_refs = vec![ObjectRef {
+                id: ag_iso_stack::object_pool::ObjectId::new(4).unwrap(),
+                offset: Point { x: -1, y: -1 },
+            }];
+        }
+        let shown = if matches!(object, Object::OutputRectangle(_)) {
+            &frame
+        } else {
+            object
+        };
+        let image = crate::graphics_context_raster::rasterize_paint(160, 160, 1 << 17, |ui| {
+            with_shown_transform(ui, transform, |ui| {
+                shown.render(ui, &pool, Point { x: 10, y: 10 });
+            });
+        })
+        .unwrap();
+        (0..160)
+            .map(|y| (0..160).map(|x| image[(x, y)] == red).collect())
+            .collect()
+    }
+
+    const ZOOMS: [f32; 5] = [0.99, 0.9, 0.75, 0.5, 0.3];
+
+    #[test]
+    fn lines_the_terminal_does_not_show_stay_hidden_at_every_zoom() {
+        let mut rectangle = crate::default_object(ObjectType::OutputRectangle);
+        if let Object::OutputRectangle(o) = &mut rectangle {
+            (o.width, o.height, o.line_suppression) = (300, 300, 0);
+            o.line_attributes = NullableObjectId::new(2);
+        }
+        // The right and bottom edges are drawn just outside the polygon.
+        let mut polygon = crate::default_object(ObjectType::OutputPolygon);
+        if let Object::OutputPolygon(o) = &mut polygon {
+            (o.width, o.height, o.polygon_type) = (100, 40, 2);
+            o.line_attributes = NullableObjectId::new(2);
+            o.points = [(0, 0), (100, 0), (100, 40), (0, 40)]
+                .map(|(x, y)| Point { x, y })
+                .to_vec();
+        }
+        for (step, zoom) in ZOOMS.into_iter().cycle().take(20).enumerate() {
+            let offset = egui::vec2(0.13, 0.29) * step as f32;
+            let transform = TSTransform::new(offset, zoom);
+            let context = format!("zoom {zoom}, offset {offset}");
+            let pixels = line_pixels(&rectangle, 0xffff, transform);
+            assert!(!pixels.iter().flatten().any(|red| *red), "{context}");
+
+            let pixels = line_pixels(&polygon, 0xffff, transform);
+            let red = |x: std::ops::Range<f32>, y: std::ops::Range<f32>| {
+                let from = transform * egui::pos2(x.start, y.start);
+                let to = transform * egui::pos2(x.end, y.end);
+                pixels[from.y as usize..=to.y as usize]
+                    .iter()
+                    .any(|row| row[from.x as usize..=to.x as usize].contains(&true))
+            };
+            assert!(red(40.0..60.0, 8.0..14.0), "top, {context}");
+            assert!(red(8.0..14.0, 25.0..30.0), "left, {context}");
+            assert!(!red(40.0..60.0, 40.0..56.0), "bottom, {context}");
+            assert!(!red(100.0..116.0, 25.0..30.0), "right, {context}");
+        }
+    }
+
+    #[test]
+    fn dots_keep_their_gaps_below_full_size() {
+        for (width, height) in [(100, 1), (1, 100)] {
+            let mut line = crate::default_object(ObjectType::OutputLine);
+            if let Object::OutputLine(o) = &mut line {
+                (o.width, o.height) = (width, height);
+                o.line_attributes = NullableObjectId::new(2);
+            }
+            for (step, zoom) in [0.95, 0.9, 0.8, 0.5, 0.25]
+                .into_iter()
+                .cycle()
+                .take(50)
+                .enumerate()
+            {
+                let offset = egui::vec2(0.13, 0.29) * step as f32;
+                for line_art in [0xAAAA, 0xCCCC] {
+                    let transform = TSTransform::new(offset, zoom);
+                    let pixels = line_pixels(&line, line_art, transform);
+                    // Positions along the line with a dot.
+                    let covered = if width > height {
+                        (0..160)
+                            .filter(|x| pixels.iter().any(|row| row[*x]))
+                            .count()
+                    } else {
+                        pixels.iter().filter(|row| row.contains(&true)).count()
+                    };
+                    let share = covered as f32 / (100.0 * zoom);
+                    let context = format!("{width}×{height}, {line_art:x}, {transform:?}: {share}");
+                    assert!(share > 0.0, "{context}");
+                    assert!(zoom < 0.8 || (0.35..0.65).contains(&share), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_size_looks_the_same_after_zooming_out_and_back_in() {
+        let mut line = crate::default_object(ObjectType::OutputLine);
+        if let Object::OutputLine(o) = &mut line {
+            (o.width, o.height) = (100, 1);
+            o.line_attributes = NullableObjectId::new(2);
+        }
+        let zoom = 1.0_f32 / 1.25 / 1.25 * 1.25 * 1.25;
+        assert!(zoom < 1.0);
+        let at = |zoom| line_pixels(&line, 0xffff, TSTransform::from_scaling(zoom));
+        assert_eq!(at(zoom), at(1.0));
     }
 
     #[test]

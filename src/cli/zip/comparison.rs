@@ -455,3 +455,42 @@ fn normalize_component_object_references(
     *components = serde_json::to_value(source).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rebuild_without_the_terminal_profiles_is_refused() {
+        let mut rebuilt = EditorProject::new_pool();
+        crate::cli::editing::execute_batch(
+            &mut rebuilt,
+            serde_json::json!({"actions": crate::cli::commands::parse_commands(
+                "object create WorkingSet WS\nobject create DataMask Main\n\
+                 object create OutputRectangle Mark\nobject create LineAttributes Line\n\
+                 reference set Mark line_attributes Line\nobject set Mark width=8 height=8\n\
+                 placement add WS Mark 0 0\nreference set WS active_mask Main\n",
+                std::path::Path::new("."),
+                &|_| Err("no assets".into()),
+            ).unwrap()}),
+        )
+        .unwrap();
+        let mut source = rebuilt.clone();
+        let compare = |source: &EditorProject| {
+            let mut comparison = Comparison::default();
+            loop {
+                match comparison.advance(source, &rebuilt) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        compare(&source).unwrap();
+        let mut settings = source.terminal_settings().clone();
+        settings.set_selected("minimum-vt2", true).unwrap();
+        source.set_terminal_settings(settings).unwrap();
+        let error = compare(&source).unwrap_err();
+        assert!(error.contains("project/settings/terminals"), "{error}");
+    }
+}

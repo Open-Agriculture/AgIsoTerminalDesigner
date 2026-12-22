@@ -1,6 +1,6 @@
 use ag_iso_stack::object_pool::{
     object::Object,
-    object_attributes::{ObjectRef, Point},
+    object_attributes::{NonProportionalFontSize, ObjectRef, Point},
     ObjectId, ObjectPool, ObjectType,
 };
 use ag_iso_terminal_designer::{
@@ -12,6 +12,7 @@ use ag_iso_terminal_designer::{
     default_object,
     graphics::{integration::GraphicService, GraphicAssetId},
     object_properties::PropertyKey,
+    terminal::{TerminalProfile, TerminalSettings},
     EditorProject,
 };
 use serde_json::json;
@@ -405,5 +406,79 @@ fn failed_exported_command_does_not_publish_build_artifacts() {
         !extracted.join("build").exists(),
         "failed command must not publish build artifacts"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn terminal_settings() -> TerminalSettings {
+    let restricted = TerminalProfile {
+        name: "Führerstand 'Süd' №2".into(),
+        vt_version: 3,
+        mask_size: 320,
+        designator_width: 60,
+        designator_height: 47,
+        touchscreen: Some(false),
+        // Authored out of order, as a saved file may hold them.
+        font_sizes: Some(vec![
+            NonProportionalFontSize::Px8x12,
+            NonProportionalFontSize::Px6x8,
+        ]),
+    };
+    let mut settings = TerminalSettings::default();
+    let id = settings.add(restricted.clone()).unwrap();
+    for profile in [
+        TerminalProfile {
+            name: "--vt".into(),
+            touchscreen: None,
+            font_sizes: Some(Vec::new()),
+            ..restricted.clone()
+        },
+        TerminalProfile {
+            name: "Unselected".into(),
+            touchscreen: Some(true),
+            font_sizes: None,
+            ..restricted
+        },
+    ] {
+        settings.add(profile).unwrap();
+    }
+    for target in ["vt", "minimum-vt6", &id] {
+        settings.set_selected(target, true).unwrap();
+    }
+    settings
+}
+
+#[test]
+fn exported_zip_rebuilds_terminal_profiles_and_targets() {
+    let (mut project, _, _) = source_project();
+    let plain = project_zip::generate(&project).unwrap();
+    assert!(
+        !plain.files.keys().any(|path| path.contains("terminal")),
+        "a project without terminals has no terminal file"
+    );
+    let settings = terminal_settings();
+    project.set_terminal_settings(settings.clone()).unwrap();
+    let archive = project_zip::generate(&project).unwrap();
+    let commands = std::str::from_utf8(&archive.files["shared/terminals.aitd"]).unwrap();
+    assert_eq!(commands.lines().count(), 4, "{commands}");
+    assert!(commands.contains("--fonts 8x12,6x8"), "{commands}");
+    // Everything else in the archive stays the same.
+    for (path, bytes) in &plain.files {
+        if path != "build.sh" {
+            assert_eq!(Some(bytes), archive.files.get(path), "{path}");
+        }
+    }
+    assert_eq!(archive.files.len(), plain.files.len() + 1);
+
+    let root = temporary_directory("aitd-cli-zip-terminals");
+    extract(&archive.to_zip().unwrap(), &root);
+    let output = run_build(&root.join("build.sh"), &root);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rebuilt =
+        EditorProject::load_project(fs::read(root.join("build/project.aitp")).unwrap()).unwrap();
+    assert_eq!(rebuilt.terminal_settings(), &settings);
     fs::remove_dir_all(root).unwrap();
 }

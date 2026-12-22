@@ -2,11 +2,11 @@
 
 use super::edits::PlacementTarget;
 use crate::{
-    components::{MaterializedProject, MaterializedSource},
+    components::{MaterializedProject, MaterializedSource, MaterializedSourceMap},
     operations::object_refs,
     EditorProject,
 };
-use ag_iso_stack::object_pool::{object::Object, ObjectId};
+use ag_iso_stack::object_pool::{object::Object, vt_version::VtVersion, ObjectId, ObjectPool};
 use eframe::egui;
 use std::collections::HashSet;
 
@@ -34,26 +34,83 @@ pub(crate) struct SceneItem {
     pub hit_rect: egui::Rect,
 }
 
+/// A pool with the VT dimensions and version it is laid out and painted for.
+#[derive(Clone, Copy)]
+pub(super) struct Surface<'a> {
+    pub pool: &'a ObjectPool,
+    pub mask_size: u16,
+    pub soft_key_size: (u16, u16),
+    pub version: VtVersion,
+}
+
+impl<'a> Surface<'a> {
+    /// The project's own design dimensions with the given materialized pool.
+    pub fn design(project: &EditorProject, pool: &'a ObjectPool) -> Self {
+        Self {
+            pool,
+            mask_size: project.mask_size,
+            soft_key_size: project.soft_key_size(),
+            version: project.vt_version,
+        }
+    }
+
+    /// The square data mask area with its origin at zero.
+    pub fn mask_rect(&self) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::splat(f32::from(self.mask_size)),
+        )
+    }
+
+    pub fn object(&self, id: u16) -> Option<&'a Object> {
+        self.pool.object_by_id(ObjectId::new(id).ok()?)
+    }
+}
+
+/// One mask, soft key or designator shown at a position of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Area {
+    /// The mask, Key, Working Set or auxiliary object filling the area.
+    pub object_id: u16,
+    /// The object the area stands for; an Object Pointer in a soft key slot.
+    pub selection_id: u16,
+    pub rect: egui::Rect,
+    pub is_mask: bool,
+}
+
+/// Every visible object in the given areas, laid out as the renderer paints
+/// them. Paths start with the area's index; there are no placement targets,
+/// so the result is for display and selection only.
+pub(super) fn placed_objects(surface: Surface, areas: &[Area]) -> Vec<SceneItem> {
+    let mut builder = SceneBuilder::new(surface, None);
+    for (index, area) in areas.iter().enumerate() {
+        builder.ancestry = HashSet::from([area.object_id]);
+        builder.push_object(
+            area.object_id,
+            area.rect.min,
+            area.rect,
+            area.rect,
+            vec![index],
+            None,
+            area.is_mask,
+            Some(area.selection_id),
+        );
+    }
+    builder.items
+}
+
 pub(crate) fn build_page(
     project: &EditorProject,
     materialized: &MaterializedProject,
     root: u16,
     page: usize,
 ) -> Scene {
-    let Some(root_object) = object_by_id(materialized, root) else {
+    let surface = Surface::design(project, &materialized.pool);
+    let Some(root_object) = surface.object(root) else {
         return Scene { items: Vec::new() };
     };
-    let root_bounds = egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(project.mask_size as f32, project.mask_size as f32),
-    );
-    let mut builder = SceneBuilder {
-        project,
-        materialized,
-        items: Vec::new(),
-        ancestry: HashSet::new(),
-        into_components: false,
-    };
+    let root_bounds = surface.mask_rect();
+    let mut builder = SceneBuilder::new(surface, Some(&materialized.source_map));
     let root_id = root_object.id().value();
     builder.ancestry.insert(root_id);
     builder.push_object(
@@ -96,48 +153,50 @@ pub(crate) fn mask_bounds(
     materialized: &MaterializedProject,
     root: u16,
 ) -> Vec<egui::Rect> {
-    let bounds = egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(project.mask_size as f32, project.mask_size as f32),
-    );
-    let mut builder = SceneBuilder {
-        project,
-        materialized,
-        items: Vec::new(),
-        ancestry: HashSet::from([root]),
-        into_components: true,
+    let surface = Surface::design(project, &materialized.pool);
+    let area = Area {
+        object_id: root,
+        selection_id: root,
+        rect: surface.mask_rect(),
+        is_mask: true,
     };
-    builder.push_object(
-        root,
-        bounds.min,
-        bounds,
-        bounds,
-        Vec::new(),
-        None,
-        true,
-        None,
-    );
-    builder
-        .items
+    placed_objects(surface, &[area])
         .into_iter()
         // Skip the mask itself and objects clipped away entirely.
         .filter(|item| {
-            !item.path.is_empty() && item.hit_rect.width() > 0.0 && item.hit_rect.height() > 0.0
+            item.path.len() > 1 && item.hit_rect.width() > 0.0 && item.hit_rect.height() > 0.0
         })
         .map(|item| item.rect)
         .collect()
 }
 
 struct SceneBuilder<'a> {
-    project: &'a EditorProject,
-    materialized: &'a MaterializedProject,
+    surface: Surface<'a>,
+    /// Editing scenes know which objects component instances generated: an
+    /// instance is one item with a placement target. Without this map every
+    /// object is visited and no placement can be edited.
+    source_map: Option<&'a MaterializedSourceMap>,
     items: Vec<SceneItem>,
     ancestry: HashSet<u16>,
-    /// Also visit objects generated inside component instances.
-    into_components: bool,
 }
 
-impl SceneBuilder<'_> {
+impl<'a> SceneBuilder<'a> {
+    fn new(surface: Surface<'a>, source_map: Option<&'a MaterializedSourceMap>) -> Self {
+        Self {
+            surface,
+            source_map,
+            items: Vec::new(),
+            ancestry: HashSet::new(),
+        }
+    }
+
+    fn is_component_node(&self, id: u16) -> bool {
+        matches!(
+            self.source_map.and_then(|map| map.by_object_id.get(&id)),
+            Some(MaterializedSource::ComponentNode { .. })
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_object(
         &mut self,
@@ -150,7 +209,7 @@ impl SceneBuilder<'_> {
         is_root: bool,
         selection_id_override: Option<u16>,
     ) {
-        let Some(source_object) = object_by_id(self.materialized, object_id) else {
+        let Some(source_object) = self.surface.object(object_id) else {
             return;
         };
         // An ObjectPointer paints its referred object at the pointer placement.
@@ -160,7 +219,7 @@ impl SceneBuilder<'_> {
         let Some(rendered_id) = self.resolve_pointer_id(source_object) else {
             return;
         };
-        let Some(rendered) = object_by_id(self.materialized, rendered_id) else {
+        let Some(rendered) = self.surface.object(rendered_id) else {
             return;
         };
         if is_hidden(rendered) {
@@ -170,7 +229,7 @@ impl SceneBuilder<'_> {
         let size = if is_root {
             // The mask canvas is the editor's authoritative viewport, including
             // masks whose visible content does not reach the right/bottom edge.
-            (self.project.mask_size, self.project.mask_size)
+            (self.surface.mask_size, self.surface.mask_size)
         } else {
             self.size_of(rendered, &mut HashSet::new())
         };
@@ -204,7 +263,7 @@ impl SceneBuilder<'_> {
         let (child_origin, child_parent_rect, child_clip_rect) = match rendered {
             Object::Button(_) => {
                 let inset =
-                    crate::button_geometry::object_face_inset(rendered, self.project.vt_version);
+                    crate::button_geometry::object_face_inset(rendered, self.surface.version);
                 let face = raw_outer.shrink(inset);
                 (face.min, rect.shrink(inset), face.intersect(clip_rect))
             }
@@ -214,7 +273,7 @@ impl SceneBuilder<'_> {
             | Object::AuxiliaryInputType1(_)
             | Object::AuxiliaryFunctionType2(_)
             | Object::AuxiliaryInputType2(_) => {
-                let (width, height) = self.project.soft_key_size();
+                let (width, height) = self.surface.soft_key_size;
                 let designator_rect =
                     egui::Rect::from_min_size(origin, egui::vec2(width as f32, height as f32));
                 (
@@ -239,19 +298,14 @@ impl SceneBuilder<'_> {
 
         // A materialized component root is the instance's movable unit. Its
         // generated descendants have no independent canvas placement targets.
-        if !self.into_components
-            && matches!(
-                self.materialized.source_map.by_object_id.get(&object_id),
-                Some(MaterializedSource::ComponentNode { .. })
-            )
-        {
+        if self.is_component_node(object_id) {
             return;
         }
         if children.is_empty() {
             return;
         }
         for (index, child_id, x, y) in children {
-            let Some(child) = object_by_id(self.materialized, child_id) else {
+            let Some(child) = self.surface.object(child_id) else {
                 continue;
             };
             let mut child_path = path.clone();
@@ -286,8 +340,9 @@ impl SceneBuilder<'_> {
         materialized_index: usize,
         child_id: u16,
     ) -> Option<PlacementTarget> {
+        let source_map = self.source_map?;
         if let Some(MaterializedSource::ComponentNode { instance_id, .. }) =
-            self.materialized.source_map.by_object_id.get(&child_id)
+            source_map.by_object_id.get(&child_id)
         {
             // Only the virtual root appears as a child of a canonical parent;
             // generated descendants are collapsed into this instance item.
@@ -297,30 +352,19 @@ impl SceneBuilder<'_> {
         }
 
         let inserted_before = self
-            .materialized
+            .surface
             .pool
             .object_by_id(ObjectId::new(parent_id).ok()?)
             .and_then(object_refs)
             .unwrap_or_default()
             .iter()
             .take(materialized_index)
-            .filter(|reference| {
-                matches!(
-                    self.materialized
-                        .source_map
-                        .by_object_id
-                        .get(&reference.id.value()),
-                    Some(MaterializedSource::ComponentNode { .. })
-                )
-            })
+            .filter(|reference| self.is_component_node(reference.id.value()))
             .count();
         let canonical_index = materialized_index.saturating_sub(inserted_before);
         // A child of a compiled component node is not an independently editable
         // occurrence because the component root is represented as one item.
-        if matches!(
-            self.materialized.source_map.by_object_id.get(&parent_id),
-            Some(MaterializedSource::ComponentNode { .. })
-        ) {
+        if self.is_component_node(parent_id) {
             return None;
         }
         Some(PlacementTarget::Primitive {
@@ -339,7 +383,7 @@ impl SceneBuilder<'_> {
                 | Object::AuxiliaryFunctionType2(_)
                 | Object::AuxiliaryInputType2(_)
         ) {
-            return self.project.soft_key_size();
+            return self.surface.soft_key_size;
         }
         if let Some(size) = object.as_sized_object() {
             return (size.width(), size.height());
@@ -352,13 +396,13 @@ impl SceneBuilder<'_> {
         let mut height = 0_i32;
         if let Some(children) = visible_children(object) {
             for child_ref in children {
-                let Some(child) = self.materialized.pool.object_by_id(child_ref.id) else {
+                let Some(child) = self.surface.pool.object_by_id(child_ref.id) else {
                     continue;
                 };
                 let Some(child_id) = self.resolve_pointer_id(child) else {
                     continue;
                 };
-                let Some(child) = object_by_id(self.materialized, child_id) else {
+                let Some(child) = self.surface.object(child_id) else {
                     continue;
                 };
                 let (child_width, child_height) = self.size_of(child, visiting);
@@ -388,7 +432,7 @@ impl SceneBuilder<'_> {
             let Some(id) = pointer.value.0 else {
                 return None;
             };
-            let Some(target) = self.materialized.pool.object_by_id(id) else {
+            let Some(target) = self.surface.pool.object_by_id(id) else {
                 // The renderer paints a missing-reference error at this alias.
                 return Some(current.id().value());
             };
@@ -397,16 +441,12 @@ impl SceneBuilder<'_> {
     }
 }
 
-fn object_by_id(materialized: &MaterializedProject, id: u16) -> Option<&Object> {
-    materialized.pool.object_by_id(ObjectId::new(id).ok()?)
-}
-
 fn is_hidden(object: &Object) -> bool {
     matches!(object, Object::Container(container) if container.hidden)
 }
 
 /// Only follow child lists that the preview renderer actually paints.
-fn visible_children(object: &Object) -> Option<&[ag_iso_stack::object_pool::ObjectRef]> {
+pub(super) fn visible_children(object: &Object) -> Option<&[ag_iso_stack::object_pool::ObjectRef]> {
     match object {
         Object::WorkingSet(_)
         | Object::DataMask(_)

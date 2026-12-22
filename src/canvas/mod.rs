@@ -6,6 +6,8 @@ mod layout;
 pub mod mask_view;
 mod preview;
 mod softkeys;
+mod stage;
+mod terminals;
 mod ui;
 
 pub use mask_view::MaskViewState;

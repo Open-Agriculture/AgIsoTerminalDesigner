@@ -423,33 +423,7 @@ pub fn execute(
             });
             Ok(json!({"valid":valid,"diagnostics":diagnostics}))
         }
-        AutomationAction::PreviewDesign => {
-            let mask_id = args
-                .get("mask_id")
-                .and_then(Value::as_u64)
-                .map(|value| {
-                    u16::try_from(value).map_err(|_| {
-                        DomainError::new("INVALID_ARGUMENTS", "mask_id must be between 0 and 65534")
-                    })
-                })
-                .transpose()?;
-            let mut options = cli::preview::PreviewOptions::default();
-            if args
-                .get("outlines")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let mask = mask_id.or_else(|| cli::active_mask(&state.pool).map(|id| id.value()));
-                if let Some(mask) = mask {
-                    options.outlines = crate::canvas::mask_object_bounds(project, mask);
-                }
-            }
-            let preview = cli::preview::render_design_preview_with(state, mask_id, options)
-                .map_err(|error| DomainError::new("INSPECTION_FAILED", error.to_string()))?;
-            Ok(
-                json!({"width":preview.width,"height":preview.height,"mask_id":preview.mask_id,"scale":preview.scale,"png_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&preview.image.bytes)}),
-            )
-        }
+        AutomationAction::PreviewDesign => preview_design(project, state, &args),
         AutomationAction::GetGraphic => {
             let id = args["id"].as_str().ok_or_else(|| {
                 DomainError::new(
@@ -541,6 +515,114 @@ pub fn execute(
             Ok(json!({"region":region}))
         }
     }
+}
+
+/// Render a mask, or the object `designator_id` names, for the project itself or
+/// for `terminal`. A terminal preview draws the pool its evaluation produced
+/// (`mode`: `adapted` or `unscaled`), also when errors block its export.
+fn preview_design(
+    project: &crate::EditorProject,
+    state: &cli::AiDesignState,
+    args: &Value,
+) -> Result<Value, DomainError> {
+    let mask_id = object_id_argument(args, "mask_id")?;
+    let designator_id = object_id_argument(args, "designator_id")?;
+    let failed = |message: String| DomainError::new("INSPECTION_FAILED", message);
+    let mut result = json!({});
+    let mut terminal_state = None;
+    if let Some(name) = args["terminal"].as_str() {
+        let terminal = cli::terminals::find(project.terminal_settings(), name)
+            .map_err(|message| DomainError::new("TERMINAL_NOT_FOUND", message))?;
+        let mode = args["mode"].as_str().unwrap_or("adapted");
+        let evaluation = project
+            .evaluate_terminal(&terminal)
+            .map_err(|error| failed(error.to_string()))?;
+        let pool = match mode {
+            "adapted" => evaluation.adapted_pool(),
+            "unscaled" => evaluation.unscaled_pool(),
+            _ => {
+                return Err(DomainError::new(
+                    "INVALID_ARGUMENTS",
+                    "mode must be adapted or unscaled",
+                ))
+            }
+        };
+        result["terminal"] = json!(terminal.id);
+        result["mode"] = json!(mode);
+        result["export_ready"] = json!(evaluation.report().export_ready);
+        terminal_state = Some(cli::AiDesignState {
+            pool: pool.as_ref().clone(),
+            vt_version: terminal.profile.vt_version(),
+            mask_size: terminal.profile.mask_size,
+            soft_key_size: terminal.profile.designator(),
+            ..state.clone()
+        });
+    }
+    let shown = terminal_state.as_ref().unwrap_or(state);
+    let mut options = cli::preview::PreviewOptions::default();
+    if args["outlines"].as_bool().unwrap_or(false) {
+        let root = designator_id
+            .or(mask_id)
+            .or_else(|| cli::active_mask(&shown.pool).map(|id| id.value()));
+        if let Some(root) = root {
+            options.outlines = match &terminal_state {
+                Some(shown) => {
+                    crate::canvas::mask_object_bounds(&layout_project(shown).map_err(failed)?, root)
+                }
+                None => crate::canvas::mask_object_bounds(project, root),
+            };
+        }
+    }
+    let preview = match designator_id {
+        Some(id) => cli::preview::render_designator_preview(shown, id, options),
+        None => cli::preview::render_design_preview_with(shown, mask_id, options),
+    }
+    .map_err(|error| failed(error.to_string()))?;
+    let object = if designator_id.is_some() {
+        "designator_id"
+    } else {
+        "mask_id"
+    };
+    result[object] = json!(preview.object_id);
+    result["width"] = json!(preview.width);
+    result["height"] = json!(preview.height);
+    result["scale"] = json!(preview.scale);
+    result["png_base64"] = json!(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &preview.image.bytes
+    ));
+    Ok(result)
+}
+
+fn object_id_argument(args: &Value, name: &str) -> Result<Option<u16>, DomainError> {
+    args[name]
+        .as_u64()
+        .map(|value| {
+            u16::try_from(value).map_err(|_| {
+                DomainError::new(
+                    "INVALID_ARGUMENTS",
+                    format!("{name} must be between 0 and 65534"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// A temporary project with a terminal's pool and dimensions, for the canvas
+/// layout code. It is built as a loaded file because a terminal preview may
+/// legitimately overflow, which a settings edit refuses.
+fn layout_project(state: &cli::AiDesignState) -> Result<crate::EditorProject, String> {
+    let bytes = crate::project_file::ProjectFile::new(
+        &state.pool,
+        &state.object_info,
+        state.mask_size,
+        state.soft_key_size,
+        state.vt_version,
+        None,
+    )
+    .and_then(|file| file.to_bytes())
+    .map_err(|error| error.to_string())?;
+    crate::EditorProject::load_project(bytes)
 }
 
 /// Columns `list_objects` can return, in their default order.

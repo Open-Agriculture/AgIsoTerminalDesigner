@@ -249,7 +249,7 @@ impl PreviewMode {
         mask_ui.set_clip_rect(
             (transform.inverse() * viewport.intersect(ui.clip_rect())).intersect(mask_rect),
         );
-        mask_ui.with_visual_transform(transform, |ui| {
+        crate::object_rendering::with_shown_transform(&mut mask_ui, transform, |ui| {
             if let Ok(id) = ObjectId::new(root) {
                 crate::render_object_with_preview_session(
                     ui,
@@ -262,36 +262,35 @@ impl PreviewMode {
             }
         });
         for slot in keys.slots {
+            let shown = transform * slot.rect;
+            let clip = viewport.intersect(ui.clip_rect()).intersect(shown);
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("playback_key", root, slot.index))
                     .max_rect(slot.rect),
             );
-            child.set_clip_rect(
-                (transform.inverse() * viewport.intersect(ui.clip_rect())).intersect(slot.rect),
-            );
-            child.with_visual_transform(transform, |ui| match slot.content {
+            match slot.content {
                 SlotContent::Key { id, .. } => {
-                    if let Ok(id) = ObjectId::new(id) {
-                        crate::render_object_with_preview_session(
-                            ui,
-                            &self.session,
-                            id,
-                            Default::default(),
-                            self.version,
-                            self.soft_key_size,
-                        );
-                    }
+                    child.set_clip_rect(transform.inverse() * clip);
+                    crate::object_rendering::with_shown_transform(&mut child, transform, |ui| {
+                        if let Ok(id) = ObjectId::new(id) {
+                            crate::render_object_with_preview_session(
+                                ui,
+                                &self.session,
+                                id,
+                                Default::default(),
+                                self.version,
+                                self.soft_key_size,
+                            );
+                        }
+                    });
                 }
                 SlotContent::Next | SlotContent::Previous => {
                     let next = matches!(slot.content, SlotContent::Next);
-                    if ui
-                        .put(
-                            slot.rect,
-                            egui::Button::new(if next { "Next" } else { "Previous" }),
-                        )
-                        .clicked()
-                    {
+                    child.set_clip_rect(clip);
+                    let label = egui::RichText::new(if next { "Next" } else { "Previous" })
+                        .size(egui::TextStyle::Button.resolve(ui.style()).size * scale);
+                    if child.put(shown, egui::Button::new(label)).clicked() {
                         self.page = if next {
                             (self.page + 1) % keys.pages
                         } else {
@@ -300,7 +299,7 @@ impl PreviewMode {
                     }
                 }
                 _ => {}
-            });
+            }
         }
     }
 }

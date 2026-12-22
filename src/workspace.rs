@@ -1,7 +1,7 @@
 //! Application-owned dock layout; tabs carry identity, never project data.
 use crate::designer_settings::AppPreferences;
 use eframe::egui;
-use egui_dock::{DockState, NodeIndex};
+use egui_dock::{DockState, Node, NodeIndex, Split};
 use serde::{Deserialize, Serialize};
 
 pub const STORAGE_KEY: &str = "designer_workspace_v1";
@@ -14,6 +14,8 @@ pub enum Pane {
     Canvas,
     Properties,
     Ancestry,
+    /// Findings for the target terminals. Hidden until opened.
+    Compatibility,
 }
 impl Pane {
     pub const ALL: &'static [Self] = &[
@@ -23,6 +25,7 @@ impl Pane {
         Self::Canvas,
         Self::Properties,
         Self::Ancestry,
+        Self::Compatibility,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -32,6 +35,7 @@ impl Pane {
             Self::Canvas => "Canvas",
             Self::Properties => "Properties",
             Self::Ancestry => "Selection Ancestry",
+            Self::Compatibility => "Compatibility",
         }
     }
 }
@@ -61,6 +65,7 @@ where
         Canvas,
         Properties,
         Ancestry,
+        Compatibility,
         Proposal,
     }
     let mut dock = DockState::<StoredPane>::deserialize(deserializer)?;
@@ -158,6 +163,19 @@ impl Workspace {
             // `find_tab` just returned this path, so it is valid
             let _ = self.dock.set_active_tab(location);
             self.dock.set_focused_node_and_surface(location.node_path());
+            return;
+        }
+        let canvas = (pane == Pane::Compatibility)
+            .then(|| self.dock.find_tab(&Pane::Canvas))
+            .flatten();
+        if let Some(canvas) = canvas {
+            // Findings point at the design, so both stay visible.
+            self.dock.split(
+                canvas.node_path(),
+                Split::Below,
+                0.5,
+                Node::leaf_with(vec![pane]),
+            );
         } else {
             self.dock.push_to_focused_leaf(pane);
         }
@@ -168,7 +186,7 @@ impl Workspace {
         }
     }
     pub fn valid(&self) -> bool {
-        use egui_dock::{Node, Surface};
+        use egui_dock::Surface;
         let surfaces = self.dock.iter_surfaces().collect::<Vec<_>>();
         if !matches!(surfaces.first(), Some(Surface::Main(_))) {
             return false;
@@ -215,5 +233,100 @@ impl Workspace {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Application storage in the format eframe writes to disk.
+    #[derive(Default)]
+    struct Storage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// Save as `saved` and load as the current workspace.
+    fn reload(saved: &impl Serialize) -> Workspace {
+        let mut storage = Storage::default();
+        eframe::set_value(&mut storage, STORAGE_KEY, saved);
+        let restored: Workspace = eframe::get_value(&storage, STORAGE_KEY).unwrap();
+        assert!(restored.valid());
+        restored
+    }
+
+    #[test]
+    fn layouts_saved_before_the_compatibility_pane_still_load() {
+        #[derive(Serialize)]
+        enum OldPane {
+            Objects,
+            Canvas,
+            Properties,
+            Proposal,
+        }
+        #[derive(Serialize)]
+        struct OldWorkspace {
+            dock: DockState<OldPane>,
+            ancestry_expanded: bool,
+        }
+        let mut dock = DockState::new(vec![OldPane::Canvas, OldPane::Proposal]);
+        let [center, _] =
+            dock.main_surface_mut()
+                .split_left(NodeIndex::root(), 0.3, vec![OldPane::Objects]);
+        dock.main_surface_mut()
+            .split_right(center, 0.7, vec![OldPane::Properties]);
+
+        let mut workspace = reload(&OldWorkspace {
+            dock,
+            ancestry_expanded: true,
+        });
+        assert!(workspace.ancestry_expanded);
+        for pane in [Pane::Objects, Pane::Canvas, Pane::Properties] {
+            assert!(workspace.contains(pane), "{pane:?}");
+        }
+        assert!(!workspace.contains(Pane::Compatibility));
+
+        workspace.open(Pane::Compatibility);
+        assert!(reload(&workspace).contains(Pane::Compatibility));
+    }
+
+    #[test]
+    fn compatibility_is_hidden_by_default_and_opens_below_the_canvas() {
+        let mut workspace = Workspace::new(&AppPreferences::default());
+        assert!(!workspace.contains(Pane::Compatibility));
+
+        workspace.open(Pane::Compatibility);
+        assert!(workspace.valid());
+        let canvas = workspace.dock.find_tab(&Pane::Canvas).unwrap();
+        let findings = workspace.dock.find_tab(&Pane::Compatibility).unwrap();
+        assert_eq!(canvas.surface, findings.surface);
+        assert_ne!(canvas.node, findings.node, "both panes stay visible");
+        assert_eq!(canvas.node.parent(), findings.node.parent());
+
+        // Opening it again only activates it; closing removes the split.
+        workspace.open(Pane::Compatibility);
+        assert!(workspace.valid());
+        workspace.close(Pane::Compatibility);
+        assert!(workspace.valid());
+        assert!(!workspace.contains(Pane::Compatibility));
+    }
+
+    #[test]
+    fn compatibility_opens_without_a_canvas() {
+        let mut workspace = Workspace::new(&AppPreferences::default());
+        workspace.close(Pane::Canvas);
+        workspace.open(Pane::Compatibility);
+        assert!(reload(&workspace).contains(Pane::Compatibility));
     }
 }

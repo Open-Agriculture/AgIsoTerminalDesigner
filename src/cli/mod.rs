@@ -13,6 +13,8 @@ pub mod schema;
 pub mod session;
 pub mod snapshot;
 pub mod string_authoring;
+pub mod terminal_export;
+pub mod terminals;
 pub mod tools;
 pub mod zip;
 

@@ -343,6 +343,62 @@ pub(crate) fn validate_new_placements_with_soft_key_size(
     Err(ContainmentError::new(overflows))
 }
 
+/// Every placement outside its parent at the given terminal dimensions, in a
+/// stable order. Repeated identical placements are listed once.
+pub(crate) fn all_overflows(
+    pool: &ObjectPool,
+    mask_size: u16,
+    soft_key_size: (u16, u16),
+    version: VtVersion,
+) -> Vec<Overflow> {
+    let mut overflows: Vec<_> = placements(pool, mask_size, Some(soft_key_size), version)
+        .into_values()
+        .chain(window_placements(pool, mask_size, soft_key_size, version).into_values())
+        .flatten()
+        .filter(|placement| placement.overflow != [0; 4])
+        .map(|placement| placement.overflow_report(overflow_edge(placement.overflow, &[])))
+        .collect();
+    overflows.sort_by_key(|o| (o.parent_id, o.child_id, o.y, o.x, o.edge));
+    overflows.dedup();
+    overflows
+}
+
+/// Placements in Window Masks. They are not part of [`placements`], which also
+/// decides which edits are refused. The bounds are the whole mask: an IOP
+/// import reads every window as one cell, so its real area is not known.
+fn window_placements(
+    pool: &ObjectPool,
+    mask_size: u16,
+    soft_key_size: (u16, u16),
+    version: VtVersion,
+) -> HashMap<PlacementKey, Vec<Placement>> {
+    let area = Bounds {
+        x: 0,
+        y: 0,
+        width: mask_size.into(),
+        height: mask_size.into(),
+    };
+    let mut output = HashMap::new();
+    for object in pool.objects() {
+        if matches!(object, Object::WindowMask(_)) {
+            let id = object.id().value();
+            traverse_parent(
+                pool,
+                object,
+                area,
+                area,
+                vec![(id, id)],
+                Some(soft_key_size),
+                version,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut output,
+            );
+        }
+    }
+    output
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PlacementKey {
     parent_id: u16,

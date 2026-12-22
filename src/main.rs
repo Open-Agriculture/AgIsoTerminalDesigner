@@ -10,6 +10,11 @@ mod designer_settings;
 #[cfg(test)]
 mod hierarchy_tests;
 mod shared_attributes;
+mod terminal_export_ui;
+mod terminal_profiles_ui;
+mod terminal_report_ui;
+#[cfg(test)]
+mod terminal_ui_tests;
 mod workspace;
 use workspace::{Pane, Workspace};
 
@@ -484,6 +489,10 @@ pub struct DesignerApp {
     reassign_ids_open: bool,
     reassign_include_overrides: bool,
     dimensions_draft: Option<DimensionsDraft>,
+    compatibility: terminal_report_ui::CompatibilityPane,
+    terminal_export: terminal_export_ui::TerminalExport,
+    /// Reveal the selected object even when the selection did not change.
+    navigate_to_selection: bool,
     pending_action: Option<PendingAction>,
     confirm_discard_recovery: Option<PendingAction>,
     save_then_continue: Option<PendingAction>,
@@ -872,6 +881,65 @@ impl DesignerApp {
         self.shared_attributes = shared_attributes::SharedAttributes::default();
         self.reassign_ids_open = false;
         self.dimensions_draft = None;
+        self.compatibility = Default::default();
+        self.terminal_export.close();
+    }
+
+    fn open_project_settings(&mut self) {
+        self.project_settings_open = true;
+        self.dimensions_draft = self.project.as_ref().map(DimensionsDraft::from_project);
+    }
+
+    /// Act on a click in the Compatibility pane.
+    fn handle_report_action(&mut self, action: terminal_report_ui::ReportAction) {
+        use terminal_report_ui::ReportAction;
+        let Some(project) = self.project.as_mut() else {
+            return;
+        };
+        match action {
+            ReportAction::SelectObject(id) => {
+                self.navigate_to_selection =
+                    terminal_report_ui::select_object(project, &mut self.canvas, id);
+            }
+            ReportAction::AddBuiltinTargets => {
+                if let Err(error) = terminal_profiles_ui::add_builtin_targets(project) {
+                    self.error_message = Some(error);
+                }
+            }
+            ReportAction::OpenSettings => {
+                if !self.project_settings_open {
+                    self.open_project_settings();
+                }
+                if let Some(draft) = &mut self.dimensions_draft {
+                    draft.reveal_terminals = true;
+                }
+            }
+        }
+    }
+
+    fn show_terminal_export(&mut self, ctx: &egui::Context) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(terminals) = self.terminal_export.show(ctx, project) else {
+            return;
+        };
+        match ag_iso_terminal_designer::cli::terminal_export::terminal_export_zip(
+            project, &terminals,
+        ) {
+            Ok(contents) => {
+                self.terminal_export.close();
+                self.save_zip(
+                    contents,
+                    "terminal-exports.zip",
+                    "Terminal exports ZIP",
+                    ctx,
+                );
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Could not export for terminals: {error}"));
+            }
+        }
     }
 
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
@@ -1022,6 +1090,9 @@ impl DesignerApp {
             reassign_ids_open: false,
             reassign_include_overrides: false,
             dimensions_draft: None,
+            compatibility: Default::default(),
+            terminal_export: Default::default(),
+            navigate_to_selection: false,
             pending_action: None,
             confirm_discard_recovery: None,
             save_then_continue: None,
@@ -1608,18 +1679,25 @@ impl DesignerApp {
         ctx.request_repaint();
     }
 
-    fn save_cli_zip_contents(&mut self, contents: Vec<u8>, ctx: &egui::Context) {
+    /// Ask where to save a ZIP; browsers download it.
+    fn save_zip(
+        &mut self,
+        contents: Vec<u8>,
+        file_name: &str,
+        description: &'static str,
+        ctx: &egui::Context,
+    ) {
         let sender = self.file_channel.0.clone();
         let ctx = ctx.clone();
         let task = rfd::AsyncFileDialog::new()
-            .set_file_name("project.zip")
-            .add_filter("CLI project ZIP", &["zip"])
+            .set_file_name(file_name)
+            .add_filter(description, &["zip"])
             .save_file();
         execute(async move {
             if let Some(file) = task.await {
                 if let Err(error) = file.write(&contents).await {
                     let _ = sender.send(FileEvent::Failed(format!(
-                        "Failed to save CLI ZIP: {error}"
+                        "Failed to save {description}: {error}"
                     )));
                     ctx.request_repaint();
                 }
@@ -2937,7 +3015,7 @@ impl eframe::App for DesignerApp {
                 self.cli_zip_export = None;
                 match outcome {
                     cli_zip_export::Outcome::Complete(contents) => {
-                        self.save_cli_zip_contents(contents, ctx);
+                        self.save_zip(contents, "project.zip", "CLI project ZIP", ctx);
                     }
                     cli_zip_export::Outcome::Cancelled => (),
                     cli_zip_export::Outcome::Failed(error) => {
@@ -3272,6 +3350,12 @@ impl eframe::App for DesignerApp {
                             self.save_pool();
                             ui.close();
                         }
+                        if ui.button("Export for Terminals…").clicked() {
+                            if let Some(project) = &self.project {
+                                self.terminal_export.open(project);
+                            }
+                            ui.close();
+                        }
                         if ui.button("Export Header…").clicked() {
                             self.save_header();
                             ui.close();
@@ -3301,10 +3385,12 @@ impl eframe::App for DesignerApp {
                             self.reassign_include_overrides = false;
                             ui.close();
                         }
+                        if ui.button("Terminal Compatibility").clicked() {
+                            self.workspace.open(Pane::Compatibility);
+                            ui.close();
+                        }
                         if ui.button("Project Settings…").clicked() {
-                            self.project_settings_open = true;
-                            self.dimensions_draft =
-                                self.project.as_ref().map(DimensionsDraft::from_project);
+                            self.open_project_settings();
                             ui.close();
                         }
                     });
@@ -3382,6 +3468,7 @@ impl eframe::App for DesignerApp {
 
         self.show_id_reassignment(ctx);
         self.show_replace_dialog(ctx);
+        self.show_terminal_export(ctx);
 
         let requested_pane = designer_settings::show_project_settings(
             ctx,
@@ -3452,7 +3539,7 @@ impl eframe::App for DesignerApp {
             pool.set_object_id_format(self.preferences.object_id_format);
             pool.set_show_object_ids(self.preferences.show_object_ids);
             let selected_before_navigation = pool.get_selected();
-            let mut explicit_navigation = false;
+            let mut explicit_navigation = std::mem::take(&mut self.navigate_to_selection);
             if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Extra1)) {
                 pool.set_previous_selected();
             } else if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Extra2)) {
@@ -3537,18 +3624,7 @@ impl eframe::App for DesignerApp {
                 || pool.get_selected() != selected_before_navigation
                 || explicit_navigation
             {
-                if let Some(selected) = pool.get_selected().0 {
-                    if let Some(root) = self.mask_view.navigate(pool, selected.value()) {
-                        if let Ok(materialized) = pool.materialize_shared() {
-                            self.canvas.navigate_to_object(
-                                pool,
-                                &materialized,
-                                root,
-                                selected.value(),
-                            );
-                        }
-                    }
-                }
+                self.canvas.follow_selection(pool, &mut self.mask_view);
                 ctx.request_repaint();
             }
         }
@@ -4081,6 +4157,11 @@ impl DesignerApp {
                 if self.workspace.ancestry_expanded {
                     egui::ScrollArea::vertical()
                         .show(ui, |ui| render_selected_ancestry_panel(ui, pool));
+                }
+            }
+            Pane::Compatibility => {
+                if let Some(action) = self.compatibility.show(ui, pool) {
+                    self.handle_report_action(action);
                 }
             }
         }

@@ -21,6 +21,7 @@ use crate::operations::{
     OperationHistory, OperationTransaction, PreparedTransaction, TransactionDiagnostics,
     ValidationContext, CURRENT_OPERATION_SCHEMA_VERSION,
 };
+use crate::terminal::{TerminalEntry, TerminalEvaluation, TerminalSettings};
 use crate::{project_file::ProjectFile, smart_naming, ObjectIdFormat, ObjectInfo, SoftKeyLayout};
 
 const MAX_UNDO_REDO_SELECTED: usize = 20;
@@ -56,6 +57,7 @@ struct ProjectContentCheckpoint {
     soft_key_layout: SoftKeyLayout,
     vt_version: VtVersion,
     object_id_ranges: crate::ObjectIdRanges,
+    terminals: TerminalSettings,
     components: ComponentSource,
     graphics: crate::graphics::GraphicLibrary,
 }
@@ -75,6 +77,7 @@ struct DesignDimensions {
     vt_version: VtVersion,
     soft_key_layout: SoftKeyLayout,
     object_id_ranges: crate::ObjectIdRanges,
+    terminals: TerminalSettings,
 }
 
 /// Derived state belongs to one authoritative project state, never to its copies.
@@ -83,6 +86,9 @@ struct ProjectCache {
     state: Option<(ProjectRevision, DesignDimensions)>,
     materialized: Option<ComponentResult<Arc<MaterializedProject>>>,
     property_choices: HashMap<(ObjectId, crate::object_properties::PropertyKey, String), bool>,
+    compatible_vt_versions: Option<Vec<u8>>,
+    /// One evaluation per terminal configuration, for the current state only.
+    terminal_evaluations: Vec<(TerminalEntry, Arc<TerminalEvaluation>)>,
 }
 
 impl Clone for ProjectCache {
@@ -140,6 +146,8 @@ pub struct EditorProject {
     /// Application preference, excluded from project content and history.
     show_object_ids: bool,
     object_id_ranges: crate::ObjectIdRanges,
+    /// Custom terminal profiles and selected targets; never exported.
+    terminals: TerminalSettings,
     object_info: RefCell<HashMap<ObjectId, ObjectInfo>>,
     /// Metadata draft edited by the UI and committed through operations.
     mut_object_info: RefCell<HashMap<ObjectId, ObjectInfo>>,
@@ -223,6 +231,7 @@ impl From<ObjectPool> for EditorProject {
             object_id_format: ObjectIdFormat::default(),
             show_object_ids: false,
             object_id_ranges: crate::ObjectIdRanges::defaults(),
+            terminals: TerminalSettings::default(),
             object_info: RefCell::new(HashMap::new()),
             mut_object_info: RefCell::new(HashMap::new()),
             renaming_object: RefCell::new(None),
@@ -346,6 +355,7 @@ impl EditorProject {
             object_id_format: self.object_id_format,
             show_object_ids: self.show_object_ids,
             object_id_ranges: self.object_id_ranges.clone(),
+            terminals: self.terminals.clone(),
             object_info: RefCell::new(self.object_info.borrow().clone()),
             mut_object_info: RefCell::new(self.object_info.borrow().clone()),
             ..Self::default()
@@ -747,6 +757,7 @@ impl EditorProject {
         self.vt_version = dimensions.vt_version;
         self.soft_key_layout = dimensions.soft_key_layout;
         self.object_id_ranges = dimensions.object_id_ranges;
+        self.terminals = dimensions.terminals;
         self.selected_object = NullableObjectId(selected_after);
         self.pending_selected_object
             .set(NullableObjectId(selected_after));
@@ -1080,6 +1091,7 @@ impl EditorProject {
             soft_key_layout: self.soft_key_layout,
             vt_version: self.vt_version,
             object_id_ranges: self.object_id_ranges.clone(),
+            terminals: self.terminals.clone(),
             components: self.components.clone(),
             graphics: self.graphics.clone(),
         }
@@ -1210,6 +1222,7 @@ impl EditorProject {
             vt_version: self.vt_version,
             soft_key_layout: self.soft_key_layout,
             object_id_ranges: self.object_id_ranges.clone(),
+            terminals: self.terminals.clone(),
         }
     }
 
@@ -1219,6 +1232,7 @@ impl EditorProject {
         self.vt_version = dimensions.vt_version;
         self.soft_key_layout = dimensions.soft_key_layout;
         self.object_id_ranges = dimensions.object_id_ranges;
+        self.terminals = dimensions.terminals;
         self.bump_revision();
         self.refresh_dirty();
     }
@@ -1281,6 +1295,28 @@ impl EditorProject {
         soft_key_layout: SoftKeyLayout,
         object_id_ranges: crate::ObjectIdRanges,
     ) -> ComponentResult<()> {
+        self.set_project_configuration_with_terminals(
+            mask_size,
+            soft_key_size,
+            vt_version,
+            soft_key_layout,
+            object_id_ranges,
+            self.terminals.clone(),
+        )
+    }
+
+    /// Apply every project setting, terminal profiles included, atomically as
+    /// one undo action. Terminals describe hardware only: they never change
+    /// pool content or the ordinary IOP export.
+    pub fn set_project_configuration_with_terminals(
+        &mut self,
+        mask_size: u16,
+        soft_key_size: (u16, u16),
+        vt_version: VtVersion,
+        soft_key_layout: SoftKeyLayout,
+        object_id_ranges: crate::ObjectIdRanges,
+        terminals: TerminalSettings,
+    ) -> ComponentResult<()> {
         if !(2..=6).contains(&u8::from(vt_version)) {
             return Err(ComponentError::new(
                 "UNSUPPORTED_VT_VERSION",
@@ -1299,6 +1335,9 @@ impl EditorProject {
         object_id_ranges
             .validate(vt_version)
             .map_err(|message| ComponentError::new("INVALID_OBJECT_ID_RANGES", message))?;
+        terminals
+            .validate()
+            .map_err(|message| ComponentError::new("INVALID_TERMINAL_PROFILE", message))?;
         let before = self.dimensions();
         let after = DesignDimensions {
             mask_size,
@@ -1306,17 +1345,46 @@ impl EditorProject {
             vt_version,
             soft_key_layout,
             object_id_ranges,
+            terminals,
         };
         if before == after {
             return Ok(());
         }
-        let mut candidate = self.canvas_preview_copy();
-        candidate.mask_size = mask_size;
-        candidate.soft_key_size = soft_key_size;
-        candidate.vt_version = vt_version;
-        candidate.soft_key_layout = soft_key_layout;
-        candidate.object_id_ranges = after.object_id_ranges.clone();
-        self.validate_batch_candidate(&candidate)?;
+        let terminals_changed = before.terminals != after.terminals;
+        let only_terminals = after
+            == DesignDimensions {
+                terminals: after.terminals.clone(),
+                ..before.clone()
+            };
+        if !only_terminals {
+            let mut candidate = self.canvas_preview_copy();
+            candidate.mask_size = mask_size;
+            candidate.soft_key_size = soft_key_size;
+            candidate.vt_version = vt_version;
+            candidate.soft_key_layout = soft_key_layout;
+            candidate.object_id_ranges = after.object_id_ranges.clone();
+            self.validate_batch_candidate(&candidate)?;
+        }
+        let description = if only_terminals {
+            "Change terminals"
+        } else if terminals_changed
+            || self.vt_version != vt_version
+            || self.soft_key_layout != soft_key_layout
+        {
+            "Change project settings"
+        } else {
+            "Change design dimensions"
+        };
+        self.push_dimension_change(description, before, after);
+        Ok(())
+    }
+
+    fn push_dimension_change(
+        &mut self,
+        description: &str,
+        before: DesignDimensions,
+        after: DesignDimensions,
+    ) {
         let transaction_id = uuid::Uuid::new_v4().to_string();
         self.dimension_history
             .insert(transaction_id.clone(), (before, after.clone()));
@@ -1324,13 +1392,7 @@ impl EditorProject {
             .borrow_mut()
             .push(AppliedTransaction {
                 transaction_id,
-                description: Some(
-                    if self.vt_version != vt_version || self.soft_key_layout != soft_key_layout {
-                        "Change project settings".into()
-                    } else {
-                        "Change design dimensions".into()
-                    },
-                ),
+                description: Some(description.into()),
                 forward_operations: vec![],
                 inverse_operations: vec![],
                 affected_objects: vec![],
@@ -1338,7 +1400,92 @@ impl EditorProject {
             });
         self.prune_checkpoint_history();
         self.restore_dimensions(after);
-        Ok(())
+    }
+
+    /// Custom terminal profiles and the selected target terminals.
+    pub fn terminal_settings(&self) -> &TerminalSettings {
+        &self.terminals
+    }
+
+    /// Replace the terminal profiles and targets as one undo action.
+    pub fn set_terminal_settings(&mut self, terminals: TerminalSettings) -> ComponentResult<()> {
+        self.set_project_configuration_with_terminals(
+            self.mask_size,
+            self.soft_key_size,
+            self.vt_version,
+            self.soft_key_layout,
+            self.object_id_ranges.clone(),
+            terminals,
+        )
+    }
+
+    /// VT2–VT6 versions that accept the design without adaptation.
+    pub fn compatible_vt_versions(&self) -> ComponentResult<Vec<u8>> {
+        let materialized = self.materialize_shared()?;
+        if let Some(versions) = &self.cache.borrow().compatible_vt_versions {
+            return Ok(versions.clone());
+        }
+        let versions = crate::terminal::evaluate_original_versions(&materialized.pool);
+        self.cache.borrow_mut().compatible_vt_versions = Some(versions.clone());
+        Ok(versions)
+    }
+
+    /// Evaluate and adapt the materialized design, components included, for
+    /// one terminal. Results are cached until the project or profile changes.
+    pub fn evaluate_terminal(
+        &self,
+        terminal: &TerminalEntry,
+    ) -> ComponentResult<Arc<TerminalEvaluation>> {
+        let versions = self.compatible_vt_versions()?;
+        if let Some((_, evaluation)) = self
+            .cache
+            .borrow()
+            .terminal_evaluations
+            .iter()
+            .find(|(cached, _)| cached == terminal)
+        {
+            return Ok(evaluation.clone());
+        }
+        let materialized = self.materialize_shared()?;
+        let info = self.object_info.borrow();
+        let mut names = self.component_object_names();
+        let mut allowed_references = std::collections::BTreeMap::new();
+        for object in self.pool.objects() {
+            let id = object.id();
+            if let Some(name) = info.get(&id).and_then(|info| info.name.clone()) {
+                names.insert(id.value(), name);
+            }
+            if let Some(info) = info.get(&id).filter(|i| !i.allowed_references.is_empty()) {
+                allowed_references.insert(
+                    id.value(),
+                    info.allowed_references
+                        .iter()
+                        .map(|id| id.value())
+                        .collect(),
+                );
+            }
+        }
+        let evaluation = Arc::new(crate::terminal::evaluate(
+            &crate::terminal::ReferenceDesign {
+                pool: &materialized.pool,
+                names: &names,
+                allowed_references: &allowed_references,
+                mask_size: self.mask_size,
+                soft_key_size: self.soft_key_size,
+                vt_version: self.vt_version,
+            },
+            terminal,
+            &versions,
+        ));
+        let mut cache = self.cache.borrow_mut();
+        // Editing a profile replaces its previous evaluation.
+        cache
+            .terminal_evaluations
+            .retain(|(cached, _)| cached.id != terminal.id);
+        cache
+            .terminal_evaluations
+            .push((terminal.clone(), evaluation.clone()));
+        Ok(evaluation)
     }
 
     pub fn set_object_name(&self, object: &Object, name: String) {
@@ -2338,6 +2485,7 @@ impl EditorProject {
         )?;
         project.components = self.components.clone();
         project.graphics = self.graphics.clone();
+        project.set_terminals(self.terminals.clone());
         project.to_bytes()
     }
 
@@ -2403,6 +2551,7 @@ impl EditorProject {
         editor_project.soft_key_layout = settings.soft_key_layout;
         editor_project.vt_version = settings.vt_version();
         editor_project.object_id_ranges = settings.object_id_ranges.clone();
+        editor_project.terminals = settings.terminals.clone();
 
         // Restore object metadata
         let metadata = project.get_metadata();

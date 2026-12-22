@@ -235,6 +235,9 @@ pub enum EditActionKind {
         end: u16,
     },
     IdRangeReset,
+    Terminal {
+        edit: crate::cli::terminals::TerminalEdit,
+    },
     ComponentCapture {
         root: u16,
         name: String,
@@ -745,6 +748,7 @@ fn apply_kind(
             project.set_object_id_ranges(ranges)
         }
         A::IdRangeReset => project.reset_object_id_ranges(),
+        A::Terminal { edit } => crate::cli::terminals::apply(project, edit),
         A::Operation { operation: op } => operation(project, &op),
         A::Component { action } => {
             ComponentService::apply_intents(project, &[action]).map_err(|e| e.to_string())

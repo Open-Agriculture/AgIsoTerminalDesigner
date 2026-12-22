@@ -1,10 +1,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use ag_iso_terminal_designer::cli::{
-        commands::*,
-        editing::{EditAction, MAX_EDIT_ACTIONS},
-        protocol::AutomationAction,
-        session::Session,
+    use ag_iso_terminal_designer::{
+        cli::{
+            commands::*,
+            editing::{EditAction, MAX_EDIT_ACTIONS},
+            protocol::AutomationAction,
+            session::Session,
+            terminal_export::terminal_export_files,
+            terminals::{self, TerminalSelection},
+        },
+        terminal::{TerminalEntry, TerminalEvaluation, TerminalReport},
+        EditorProject,
     };
     use clap::{CommandFactory, Parser};
     use serde_json::{json, Value};
@@ -14,6 +20,7 @@ mod native {
         io::{self, Read},
         path::{Path, PathBuf},
         process::ExitCode,
+        sync::Arc,
     };
 
     fn error(code: &str, message: impl Into<String>) -> Value {
@@ -44,13 +51,13 @@ mod native {
                 .map_err(|e| error("PROJECT_NOT_OPEN", e))?;
             use ag_iso_terminal_designer::cli::names;
             use AutomationAction as A;
-            let object_field = match action {
-                A::GetDesignContext | A::InspectDesignRegion => Some("root_id"),
-                A::PreviewDesign => Some("mask_id"),
-                A::ListObjects => Some("parent_id"),
-                _ => None,
+            let object_fields: &[&str] = match action {
+                A::GetDesignContext | A::InspectDesignRegion => &["root_id"],
+                A::PreviewDesign => &["mask_id", "designator_id"],
+                A::ListObjects => &["parent_id"],
+                _ => &[],
             };
-            if let Some(field) = object_field {
+            for &field in object_fields {
                 if let Some(name) = args[field].as_str() {
                     args[field] = json!(names::readable_object_id(
                         project,
@@ -187,6 +194,99 @@ mod native {
             response["result"] = Value::Object(result);
             Ok(response)
         }
+        /// Readable output prints `text`, JSON output carries `result`. With a
+        /// failure message both are still reported, and the command exits with
+        /// the validation-failure code.
+        fn report(
+            &self,
+            text: String,
+            result: Value,
+            failure: Option<String>,
+        ) -> Result<Value, Value> {
+            let result = if self.machine {
+                result
+            } else {
+                json!({ "text": text })
+            };
+            match failure {
+                None => Ok(json!({"success":true,"result":result})),
+                Some(message) => {
+                    let mut response = error("VALIDATION_FAILED", message);
+                    response["success"] = json!(false);
+                    response["result"] = result;
+                    Err(response)
+                }
+            }
+        }
+    }
+
+    fn evaluate_terminals(
+        project: &EditorProject,
+        terminals: &[TerminalEntry],
+    ) -> Result<Vec<Arc<TerminalEvaluation>>, Value> {
+        terminals
+            .iter()
+            .map(|terminal| {
+                project
+                    .evaluate_terminal(terminal)
+                    .map_err(|e| error("VALIDATION_FAILED", e.to_string()))
+            })
+            .collect()
+    }
+
+    /// Names the terminals whose errors block their export, if any.
+    fn not_ready<'a>(reports: impl Iterator<Item = &'a TerminalReport>) -> Option<String> {
+        let names: Vec<_> = reports
+            .filter(|report| !report.export_ready)
+            .map(|report| report.terminal.name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| format!("Not ready to export: {}", names.join(", ")))
+    }
+
+    fn terminal_command(client: &Client, command: &TerminalCommand) -> Result<Value, Value> {
+        let session = client.session.borrow();
+        let project = session
+            .project()
+            .map_err(|e| error("PROJECT_NOT_OPEN", e))?;
+        let settings = project.terminal_settings();
+        let result = match command {
+            TerminalCommand::List => terminals::list(settings),
+            TerminalCommand::Show { terminal } => {
+                terminals::show(settings, terminal, !client.machine)
+                    .map_err(|e| error("TERMINAL_NOT_FOUND", e))?
+            }
+            _ => unreachable!("edit command converted above"),
+        };
+        Ok(json!({"success":true,"result":result}))
+    }
+
+    /// Report the design on the named terminals, or on the project's targets
+    /// when no names are given.
+    fn validate_terminals(client: &Client, names: &[String]) -> Result<Value, Value> {
+        let session = client.session.borrow();
+        let project = session
+            .project()
+            .map_err(|e| error("PROJECT_NOT_OPEN", e))?;
+        let settings = project.terminal_settings();
+        let selection = if names.is_empty() {
+            TerminalSelection::targets(settings)
+        } else {
+            TerminalSelection::named(settings, names).map_err(|e| error("TERMINAL_NOT_FOUND", e))?
+        };
+        let evaluations = evaluate_terminals(project, &selection.terminals)?;
+        let failure = not_ready(evaluations.iter().map(|e| e.report()));
+        let mut text = Vec::from_iter(selection.note().map(str::to_owned));
+        text.extend(
+            evaluations
+                .iter()
+                .map(|e| terminals::report_text(e.report())),
+        );
+        let result = json!({
+            "selection": selection.kind,
+            "valid": failure.is_none(),
+            "terminals": evaluations.iter().map(|e| e.report()).collect::<Vec<_>>(),
+        });
+        client.report(text.join("\n\n"), result, failure)
     }
 
     /// Present authoring identities as names while retaining numeric protocol
@@ -338,7 +438,7 @@ mod native {
         match &cli.command {
             Command::Capabilities => {
                 return Ok(json!({"success":true,"result":{
-                    "cli_api_version":7,"json_input":false,"atomic_command_files":true,"max_edit_actions":MAX_EDIT_ACTIONS,
+                    "cli_api_version":8,"json_input":false,"atomic_command_files":true,"max_edit_actions":MAX_EDIT_ACTIONS,
                     "commands":Cli::command().get_subcommands().map(|c|json!({"name":c.get_name(),"description":c.get_about().map(ToString::to_string),"subcommands":c.get_subcommands().map(|s|s.get_name()).collect::<Vec<_>>()})).collect::<Vec<_>>()
                 }}))
             }
@@ -471,7 +571,8 @@ mod native {
                 GraphicsCommand::Export {id,output,force}=>client.output(A::GetGraphic,json!({"id":id,"export":true}),"/graphic/png_base64",&output,force),
                 _=>unreachable!("edit command converted above"),
             },
-            Command::Validate=> {
+            Command::Validate {terminals,all_terminals} if all_terminals || !terminals.is_empty()=>validate_terminals(&client,&terminals),
+            Command::Validate {..}=> {
                 let mut response = client.request(A::ValidateDesign,json!({}))?;
                 if response["result"]["valid"] == false {
                     response["success"] = json!(false);
@@ -479,7 +580,8 @@ mod native {
                     Err(response)
                 } else { Ok(response) }
             },
-            Command::Preview {mask,output,force,outlines}=>client.output(A::PreviewDesign,json!({"mask_id":mask,"outlines":outlines}),"png_base64",&output,force),
+            Command::Terminal {command}=>terminal_command(&client,&command),
+            Command::Preview {mask,designator,terminal,mode,output,force,outlines}=>client.output(A::PreviewDesign,json!({"mask_id":mask,"designator_id":designator,"terminal":terminal,"mode":mode,"outlines":outlines}),"png_base64",&output,force),
             Command::Export {command}=>export(&client,command),
             Command::Run {file}=>run_file(&client,&file),
             Command::Region {root,region,types,limit}=>client.request(A::InspectDesignRegion,json!({"root_id":root,"region":region,"types":types,"max_results":limit})),
@@ -596,6 +698,15 @@ mod native {
     fn export(client: &Client, command: ExportCommand) -> Result<Value, Value> {
         let (format, outputs, force) = match command {
             ExportCommand::Project { output_dir } => return export_project(client, &output_dir),
+            ExportCommand::Terminal {
+                terminal,
+                output,
+                report,
+                force,
+            } => return export_terminal(client, &terminal, &output, report.as_deref(), force),
+            ExportCommand::Terminals { output_dir } => {
+                return export_terminals(client, &output_dir)
+            }
             ExportCommand::Iop { output, force } => ("iop", vec![("iop", output)], force),
             ExportCommand::Header { output, force } => ("header", vec![("header", output)], force),
             ExportCommand::Bundle { iop, header, force } => {
@@ -608,14 +719,7 @@ mod native {
                 "IOP and header outputs must use different paths",
             ));
         }
-        for (_, path) in &outputs {
-            if fs::symlink_metadata(path).is_ok() && !force {
-                return Err(error(
-                    "OUTPUT_EXISTS",
-                    format!("{} exists; pass --force to replace it", path.display()),
-                ));
-            }
-        }
+        refuse_existing(outputs.iter().map(|(_, path)| path.as_path()), force)?;
         let session = client.session.borrow();
         let project = session
             .project()
@@ -641,13 +745,161 @@ mod native {
         }}))
     }
 
-    fn export_project(client: &Client, output: &Path) -> Result<Value, Value> {
+    fn refuse_existing<'a>(
+        paths: impl IntoIterator<Item = &'a Path>,
+        force: bool,
+    ) -> Result<(), Value> {
+        for path in paths {
+            if fs::symlink_metadata(path).is_ok() && !force {
+                return Err(error(
+                    "OUTPUT_EXISTS",
+                    format!("{} exists; pass --force to replace it", path.display()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write one terminal's adapted IOP, and its report when asked. The report
+    /// is also written when errors block the IOP.
+    fn export_terminal(
+        client: &Client,
+        name: &str,
+        output: &Path,
+        report_output: Option<&Path>,
+        force: bool,
+    ) -> Result<Value, Value> {
+        if report_output == Some(output) {
+            return Err(error(
+                "INVALID_USAGE",
+                "IOP and report outputs must use different paths",
+            ));
+        }
+        refuse_existing(std::iter::once(output).chain(report_output), force)?;
+        let session = client.session.borrow();
+        let project = session
+            .project()
+            .map_err(|e| error("PROJECT_NOT_OPEN", e))?;
+        let terminal = terminals::find(project.terminal_settings(), name)
+            .map_err(|e| error("TERMINAL_NOT_FOUND", e))?;
+        let evaluation = &evaluate_terminals(project, std::slice::from_ref(&terminal))?[0];
+        let report = evaluation.report();
+        let mut staged = Vec::new();
+        if report.export_ready {
+            let iop = evaluation
+                .export_iop()
+                .map_err(|e| error("VALIDATION_FAILED", e))?;
+            staged.push(stage_output(output, &iop)?);
+        }
+        if let Some(path) = report_output {
+            let json = report
+                .to_json()
+                .map_err(|e| error("EXPORT_FAILED", e.to_string()))?;
+            staged.push(stage_output(path, &json)?);
+        }
+        publish_outputs(&staged, force)?;
+        let mut result = json!({
+            "terminal": terminal.id,
+            "export_ready": report.export_ready,
+            "vt_version": report.terminal.vt_version,
+            "warnings": report.export_warnings(),
+            "approximations": terminals::approximations(report).count(),
+            "outputs": staged
+                .iter()
+                .map(|o| json!({"path":o.path,"bytes":o.bytes}))
+                .collect::<Vec<_>>(),
+        });
+        if report.export_ready {
+            return Ok(json!({"success":true,"result":result}));
+        }
+        result["errors"] = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.blocks_export())
+            .map(|diagnostic| json!(diagnostic))
+            .collect();
+        let mut text = terminals::blocking_errors_text(report);
+        if let Some(path) = report_output {
+            text.push_str(&format!("\nReport written to {}", path.display()));
+        }
+        client.report(text, result, not_ready(std::iter::once(report)))
+    }
+
+    /// Publish a new directory with the adapted IOP and report of every target.
+    fn export_terminals(client: &Client, output: &Path) -> Result<Value, Value> {
+        refuse_existing_directory(output)?;
+        let session = client.session.borrow();
+        let project = session
+            .project()
+            .map_err(|e| error("PROJECT_NOT_OPEN", e))?;
+        let selection = TerminalSelection::targets(project.terminal_settings());
+        let evaluations = evaluate_terminals(project, &selection.terminals)?;
+        let files = terminal_export_files(project, &selection.terminals)
+            .map_err(|e| error("EXPORT_FAILED", e.to_string()))?;
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| error("OUTPUT_FAILED", e.to_string()))?;
+        }
+        publish_new_directory(
+            output,
+            files.iter().map(|f| (f.path.as_str(), f.bytes.as_slice())),
+        )?;
+        let mut text = Vec::from_iter(selection.note().map(str::to_owned));
+        text.push(format!("Exported to {}:", output.display()));
+        let mut exported = Vec::new();
+        for report in evaluations.iter().map(|e| e.report()) {
+            let folder = format!("{}/", report.terminal_id);
+            let paths: Vec<_> = files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| path.starts_with(&folder))
+                .collect();
+            let warnings = report.export_warnings();
+            let approximations = terminals::approximations(report).count();
+            text.push(format!(
+                "  {}: {} (warnings: {warnings}, approximations: {approximations})",
+                report.terminal.name,
+                paths.join(", ")
+            ));
+            exported.push(json!({
+                "id": report.terminal_id,
+                "name": report.terminal.name,
+                "export_ready": report.export_ready,
+                "warnings": warnings,
+                "approximations": approximations,
+                "files": paths,
+            }));
+        }
+        text.extend(
+            evaluations
+                .iter()
+                .map(|e| e.report())
+                .filter(|report| !report.export_ready)
+                .map(terminals::blocking_errors_text),
+        );
+        let result = json!({
+            "output_dir": output,
+            "selection": selection.kind,
+            "terminals": exported,
+        });
+        client.report(
+            text.join("\n"),
+            result,
+            not_ready(evaluations.iter().map(|e| e.report())),
+        )
+    }
+
+    fn refuse_existing_directory(output: &Path) -> Result<(), Value> {
         if fs::symlink_metadata(output).is_ok() {
             return Err(error(
                 "OUTPUT_EXISTS",
                 format!("{} already exists", output.display()),
             ));
         }
+        Ok(())
+    }
+
+    fn export_project(client: &Client, output: &Path) -> Result<Value, Value> {
+        refuse_existing_directory(output)?;
         let validation = client.request(AutomationAction::ValidateDesign, json!({}))?;
         if validation["result"]["valid"] != true {
             return Err(error(
@@ -668,6 +920,24 @@ mod native {
         let iop = project
             .export_iop()
             .map_err(|e| error("EXPORT_FAILED", e.to_string()))?;
+        publish_new_directory(
+            output,
+            [
+                ("project.aitp", project_bytes.as_slice()),
+                ("project.iop", iop.as_slice()),
+            ],
+        )?;
+        Ok(
+            json!({"success":true,"result":{"output_dir":output,"project_bytes":project_bytes.len(),"iop_bytes":iop.len()}}),
+        )
+    }
+
+    /// Write files, named by relative path, to a hidden sibling directory and
+    /// rename it to `output`. A failure leaves no output directory behind.
+    fn publish_new_directory<'a>(
+        output: &Path,
+        files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<(), Value> {
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -681,9 +951,13 @@ mod native {
             }
         }
         let _cleanup = Cleanup(staged.clone());
-        fs::write(staged.join("project.aitp"), &project_bytes)
-            .and_then(|_| fs::write(staged.join("project.iop"), &iop))
-            .map_err(|e| error("OUTPUT_FAILED", e.to_string()))?;
+        for (path, bytes) in files {
+            let path = staged.join(path);
+            path.parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|_| fs::write(&path, bytes))
+                .map_err(|e| error("OUTPUT_FAILED", e.to_string()))?;
+        }
         publish_directory(&staged, output).map_err(|e| {
             error(
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -694,9 +968,7 @@ mod native {
                 e.to_string(),
             )
         })?;
-        Ok(
-            json!({"success":true,"result":{"output_dir":output,"project_bytes":project_bytes.len(),"iop_bytes":iop.len()}}),
-        )
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -768,6 +1040,18 @@ mod native {
             fs::read(path).map_err(|e| e.to_string())
         })?;
         client.edit(actions)
+    }
+
+    /// Text prepared by the command, followed by its error if it failed;
+    /// otherwise the generic field listing.
+    fn render_response(value: &Value) -> String {
+        let Some(text) = value["result"]["text"].as_str() else {
+            return render(value);
+        };
+        match value.get("error") {
+            Some(failure) => format!("{text}\n\n{}", render(&json!({ "error": failure }))),
+            None => text.to_owned(),
+        }
     }
 
     fn render(value: &Value) -> String {
@@ -926,7 +1210,7 @@ mod native {
                 if machine {
                     println!("{}", value)
                 } else {
-                    println!("{}", render(&value))
+                    println!("{}", render_response(&value))
                 }
                 ExitCode::SUCCESS
             }
@@ -934,7 +1218,7 @@ mod native {
                 if machine {
                     eprintln!("{}", value)
                 } else {
-                    eprintln!("{}", render(&value))
+                    eprintln!("{}", render_response(&value))
                 }
                 let code = value["error"]["code"].as_str().unwrap_or("");
                 match code {

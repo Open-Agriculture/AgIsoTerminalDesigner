@@ -373,6 +373,7 @@ impl ReplayState {
         for ((phase, sequence, directory), commands) in std::mem::take(&mut workflow.phases) {
             let label = match phase {
                 0 => "project_settings",
+                1 => "terminals",
                 5 => "import_graphics",
                 60 => "component_definition",
                 70 => "component_instance",
@@ -855,6 +856,7 @@ fn initial_workflow(
         ],
     );
     emit_id_range_settings(&mut workflow, project)?;
+    emit_terminals(&mut workflow, project.terminal_settings());
     Ok(workflow)
 }
 
@@ -1388,6 +1390,19 @@ fn emit_id_range_settings(workflow: &mut Workflow, project: &EditorProject) -> R
         workflow.command(0, "shared", tokens);
     }
     Ok(())
+}
+
+/// Recreate custom terminals, then the targets in their order. Projects without
+/// either get no terminal file.
+fn emit_terminals(workflow: &mut Workflow, settings: &crate::terminal::TerminalSettings) {
+    for profile in &settings.custom {
+        workflow.command(1, "shared", crate::cli::terminals::add_command(profile));
+    }
+    if !settings.selected.is_empty() {
+        let mut select = vec!["terminal".to_owned(), "select".into()];
+        select.extend(settings.selected.iter().cloned());
+        workflow.command(1, "shared", select);
+    }
 }
 
 fn emit_graphic_asset(
