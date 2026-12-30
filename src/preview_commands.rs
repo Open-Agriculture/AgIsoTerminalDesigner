@@ -49,6 +49,18 @@ fn apply_staged(
     }
 }
 
+fn preview_font_size(size: u8, style: FontStyle) -> Result<FontSize, String> {
+    if style.proportional {
+        Ok(FontSize::Proportional(size))
+    } else if size <= 14 {
+        Ok(FontSize::NonProportional(size.into()))
+    } else {
+        Err(format!(
+            "Invalid non-proportional font size {size} (expected 0 to 14)"
+        ))
+    }
+}
+
 fn change_font_attributes(
     pool: &mut ObjectPool,
     args: &[String],
@@ -57,9 +69,10 @@ fn change_font_attributes(
     let id = object_id(&args[0])?;
     require_type(pool, id, ObjectType::FontAttributes)?;
     let font_colour = number(&args[1], "font colour")?;
-    let font_size = FontSize::from(number(&args[2], "font size")?);
+    let size = number(&args[2], "font size")?;
     let font_type = FontType::from(number(&args[3], "font type")?);
     let font_style = FontStyle::from(number(&args[4], "font style")?);
+    let font_size = preview_font_size(size, font_style)?;
     set(pool, id, "font_colour", Value::from(font_colour))?;
     set(
         pool,
@@ -384,7 +397,7 @@ fn change_attribute(
             object.object_type()
         )
     })?;
-    let value = attribute_value(object.object_type(), key, aid, raw, version)?;
+    let value = attribute_value(object, key, aid, raw, version)?;
     set(pool, id, key.as_str(), value)?;
     Ok(vec![(id.value(), Event::OnChangeAttribute)])
 }
@@ -572,7 +585,7 @@ pub(crate) fn attribute_key(
 }
 
 fn attribute_value(
-    object_type: ObjectType,
+    object: &Object,
     key: crate::object_properties::PropertyKey,
     aid: u8,
     raw: u32,
@@ -583,6 +596,7 @@ fn attribute_value(
     use ag_iso_stack::object_pool::object_attributes::{
         Alignment, FormatType, HorizontalAlignment, VerticalAlignment,
     };
+    let object_type = object.object_type();
     let kind = macro_attribute_value_kind(object_type, Some(aid), version);
     if kind == MacroAttributeValueKind::Unknown {
         return Err(format!(
@@ -614,7 +628,12 @@ fn attribute_value(
         K::Options => bitflag_value(object_type, raw as u8)?,
         K::Options2 => bitflag_value(object_type, raw as u8)?,
         K::FontStyle => serde_json::to_value(FontStyle::from(raw as u8)).map_err(err)?,
-        K::FontSize => serde_json::to_value(FontSize::from(raw as u8)).map_err(err)?,
+        K::FontSize => {
+            let Object::FontAttributes(font) = object else {
+                return Err("Expected a Font Attributes object".into());
+            };
+            serde_json::to_value(preview_font_size(raw as u8, font.font_style)?).map_err(err)?
+        }
         K::FontType => serde_json::to_value(FontType::from(raw as u8)).map_err(err)?,
         K::LineDirection => serde_json::to_value(match raw as u8 {
             0 => ag_iso_stack::object_pool::object_attributes::LineDirection::TopLeftToBottomRight,
@@ -770,6 +789,69 @@ mod tests {
         MacroInstruction {
             name: name.into(),
             arguments: args.iter().map(|arg| (*arg).into()).collect(),
+        }
+    }
+
+    fn font_pool() -> ObjectPool {
+        let mut pool = ObjectPool::new();
+        pool.add(crate::object_defaults::default_object(
+            ObjectType::FontAttributes,
+        ));
+        pool
+    }
+
+    fn font_size(pool: &ObjectPool) -> FontSize {
+        let Some(Object::FontAttributes(font)) = pool.object_by_id(ObjectId::new(0).unwrap())
+        else {
+            panic!()
+        };
+        font.font_size
+    }
+
+    #[test]
+    fn font_commands_use_the_new_then_current_style_for_pixel_heights() {
+        for (height, next) in [(14, 15), (15, 20), (20, 128), (128, 14)] {
+            let mut pool = font_pool();
+            let value = height.to_string();
+            apply(
+                &mut pool,
+                &instruction("change-font-attributes", &["0", "1", &value, "0", "129"]),
+                VtVersion::Version6,
+            )
+            .unwrap();
+            assert_eq!(font_size(&pool), FontSize::Proportional(height));
+
+            apply(
+                &mut pool,
+                &instruction("change-attribute", &["0", "2", &next.to_string()]),
+                VtVersion::Version6,
+            )
+            .unwrap();
+            assert_eq!(font_size(&pool), FontSize::Proportional(next));
+        }
+    }
+
+    #[test]
+    fn fixed_font_commands_reject_undefined_sizes_without_changing_the_object() {
+        let mut pool = font_pool();
+        let id = ObjectId::new(0).unwrap();
+        apply(
+            &mut pool,
+            &instruction("change-attribute", &["0", "2", "14"]),
+            VtVersion::Version6,
+        )
+        .unwrap();
+        assert_eq!(font_size(&pool), FontSize::NonProportional(14.into()));
+        let before = pool.clone();
+        for size in ["15", "20", "128"] {
+            for command in [
+                instruction("change-font-attributes", &["0", "1", size, "0", "1"]),
+                instruction("change-attribute", &["0", "2", size]),
+            ] {
+                let error = apply(&mut pool, &command, VtVersion::Version6).unwrap_err();
+                assert!(error.contains("font size"));
+                assert_eq!(pool.object_by_id(id), before.object_by_id(id));
+            }
         }
     }
 
